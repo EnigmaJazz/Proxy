@@ -64,7 +64,11 @@ from image_downscale import downscale_images
 from profile_loader import SAMPLING_FIELDS
 from llm import (
     stream_llm,
+    open_chat_stream,
     openrouter_cloud_escalation,
+    ChatStream,
+    UpstreamHTTPError,
+    UpstreamUnavailableError,
 )
 from opencode_bridge import (
     _BRIDGE_SYSTEM_PROMPT,
@@ -1342,6 +1346,16 @@ async def chat_completions(request: Request) -> Response:
         from cooling import CoolingStateMachine
         hardware_path = CoolingStateMachine.hardware_path_for_model("professional")
         session_id = _resolve_session_id(processed_messages, request.app)
+        chat_stream, err = await _open_upstream(
+            endpoint=route.model_key, payload=payload, port=route.port, headers={},
+        )
+        if err is not None:
+            if db:
+                try:
+                    await db.fail_job(job_id)
+                except (OSError, ValueError):
+                    logger.exception("Failed to mark job %s failed", job_id)
+            return err
         stream_gen = _event_stream_with_model_startup(
             state=state, app=request.app, route=route, payload=payload, fwd_headers={},
             job_id=job_id, project_id="soul",
@@ -1350,11 +1364,13 @@ async def chat_completions(request: Request) -> Response:
             hardware_path=hardware_path,
             proxy_preamble=proxy_preamble,
             session_id=session_id,
+            chat_stream=chat_stream,
         )
         if not client_stream:
             # Non-streaming client (e.g. nanobot dream/heartbeat): return
             # a JSON ChatCompletion assembled from the SSE stream.
-            return JSONResponse(await _collect_chat_completion(stream_gen))
+            body, status = await _collect_chat_completion(stream_gen)
+            return JSONResponse(body, status_code=status)
         return StreamingResponse(
             stream_gen,
             media_type="text/event-stream",
@@ -1787,6 +1803,16 @@ async def chat_completions(request: Request) -> Response:
         route.is_cpu_fallback,
     )
 
+    chat_stream, err = await _open_upstream(
+        endpoint=route.model_key, payload=payload, port=route.port, headers=fwd_headers,
+    )
+    if err is not None:
+        if db:
+            try:
+                await db.fail_job(job_id)
+            except (OSError, ValueError):
+                logger.exception("Failed to mark job %s failed", job_id)
+        return err
     stream_gen = _event_stream_with_model_startup(
         state=state,
         app=request.app,
@@ -1802,11 +1828,13 @@ async def chat_completions(request: Request) -> Response:
         client_named_model=client_named_model,
         session_id=_resolve_session_id(processed_messages, request.app),
         cache_query=user_text if classification.get("is_factual") else "",
+        chat_stream=chat_stream,
     )
     if not client_stream:
         # Non-streaming client: return a JSON ChatCompletion assembled
         # from the SSE stream (see ``_collect_chat_completion``).
-        return JSONResponse(await _collect_chat_completion(stream_gen))
+        body, status = await _collect_chat_completion(stream_gen)
+        return JSONResponse(body, status_code=status)
     return StreamingResponse(
         stream_gen,
         media_type="text/event-stream",
@@ -1815,6 +1843,61 @@ async def chat_completions(request: Request) -> Response:
             "Connection": "keep-alive",
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# Upstream preflight — know the status before building any downstream response
+# ---------------------------------------------------------------------------
+
+async def _open_upstream(
+    *,
+    endpoint: str,
+    payload: dict[str, Any],
+    port: int,
+    headers: dict[str, str],
+) -> tuple[Optional[ChatStream], Optional[JSONResponse]]:
+    """Open the upstream stream, or return the error response to send instead.
+
+    ``asyncio.CancelledError`` is deliberately not caught: a caller that is
+    cancelled must stay cancelled.
+    """
+    try:
+        chat_stream = await open_chat_stream(
+            endpoint=endpoint,
+            payload=payload,
+            port=port,
+            headers=headers,
+        )
+        return chat_stream, None
+    except UpstreamHTTPError as exc:
+        upstream_name = "PolyStrata" if endpoint != "cloud" else "Upstream service"
+        message = f"{upstream_name} returned HTTP {exc.status_code}"
+        if exc.body:
+            message += f": {exc.body}"
+        error_body: dict[str, Any] = {
+            "error": {
+                "message": message,
+                "type": "rate_limited" if exc.status_code == 429 else "upstream_error",
+            },
+        }
+        response_headers: dict[str, str] = {}
+        if exc.retry_after is not None:
+            response_headers["Retry-After"] = str(max(1, int(exc.retry_after)))
+        return None, JSONResponse(
+            error_body,
+            status_code=exc.status_code,
+            headers=response_headers or None,
+        )
+    except UpstreamUnavailableError:
+        return None, JSONResponse(
+            {
+                "error": {
+                    "message": f"PolyStrata is not available on port {port}",
+                    "type": "service_unavailable",
+                },
+            },
+            status_code=503,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1836,6 +1919,7 @@ async def _event_stream(
     client_named_model: bool = False,
     session_id: str = "",  # SHA-256[:16]:<first_seen_unix> for cross-request loop detection
     cache_query: str = "",  # user_text for semantic-cache storage (factual queries)
+    chat_stream: Optional[ChatStream] = None,
 ) -> AsyncIterator[str]:
     """
     Core SSE streaming generator.
@@ -1896,6 +1980,7 @@ async def _event_stream(
     # Stays "unknown" if the generator is closed early (client disconnect
     # delivered as GeneratorExit) so the finally block can mark the job.
     outcome = "unknown"
+    stream_source: Optional[AsyncIterator[dict[str, Any]]] = None
     try:
         # ---- Yield proxy-injected preamble events -------------------------
         # These events (e.g. params_replaced) are emitted before the
@@ -1924,12 +2009,17 @@ async def _event_stream(
             # Trailing newline: the triage must not run straight into
             # the model's response (2026-08-08).
             yield _make_status_chunk(triage_msg + "\n", kind="triage")
-        async for chunk in stream_llm(
-            endpoint=route.model_key,
-            payload=payload,
-            port=route.port,
-            headers=fwd_headers,
-        ):
+        if chat_stream is not None:
+            stream_source = chat_stream
+        else:
+            # Queue path: no preflighted stream was supplied.
+            stream_source = stream_llm(
+                endpoint=route.model_key,
+                payload=payload,
+                port=route.port,
+                headers=fwd_headers,
+            )
+        async for chunk in stream_source:
             # ---- First chunk: step down cooling ------------------------------
             if not first_chunk_seen:
                 first_chunk_seen = True
@@ -2206,17 +2296,37 @@ async def _event_stream(
         logger.exception("Stream error for job %s: %s", job_id, exc)
         if db:
             await db.fail_job(job_id)
-        # Emit error as an SSE chunk so the client knows something went wrong
+        # C2: the terminal chunk carries an upstream status when one exists,
+        # so a non-streaming client gets the same status via the collector.
+        if isinstance(exc, UpstreamHTTPError):
+            message = str(exc)
+            error_type = "upstream_error"
+            status: int = exc.status_code
+        elif isinstance(exc, UpstreamUnavailableError):
+            message = str(exc)
+            error_type = "upstream_error"
+            status = 503
+        else:
+            message = f"Proxy stream error: {str(exc)}"
+            error_type = "proxy_error"
+            status = 502
         error_chunk = json.dumps({
             "error": {
-                "message": f"Proxy stream error: {str(exc)}",
-                "type": "proxy_error",
+                "message": message,
+                "type": error_type,
+                "status": status,
             },
         })
         yield f"data: {error_chunk}\n\n"
         yield "data: [DONE]\n\n"
 
     finally:
+        # ---- Close the upstream stream (given or opened here) ---------------
+        to_close = chat_stream if chat_stream is not None else stream_source
+        if to_close is not None:
+            with contextlib.suppress(Exception):
+                await to_close.aclose()
+
         # ---- Client-disconnect fallback -------------------------------------
         # Some frameworks deliver a disconnect as GeneratorExit (the
         # generator is closed) instead of task cancellation.  Neither the
@@ -2256,6 +2366,7 @@ async def _event_stream_with_model_startup(
     client_named_model: bool = False,
     session_id: str = "",
     cache_query: str = "",
+    chat_stream: Optional[ChatStream] = None,
 ) -> AsyncIterator[str]:
     """
     Wrapper around ``_event_stream`` that ensures heavy GPU models are
@@ -2389,6 +2500,7 @@ async def _event_stream_with_model_startup(
         client_named_model=client_named_model,
         session_id=session_id,
         cache_query=cache_query,
+        chat_stream=chat_stream,
     ):
         yield chunk
 
@@ -2405,7 +2517,7 @@ async def _event_stream_with_model_startup(
 
 async def _collect_chat_completion(
     stream: AsyncIterator[str],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int]:
     """
     Collect the proxy's SSE event stream into a JSON ChatCompletion.
 
@@ -2476,7 +2588,15 @@ async def _collect_chat_completion(
                 usage = obj["usage"]
 
     if error is not None:
-        return {"error": error}
+        status = 200
+        if isinstance(error, dict):
+            try:
+                candidate = int(error.get("status", 0))
+            except (TypeError, ValueError):
+                candidate = 0
+            if 400 <= candidate <= 599:
+                status = candidate
+        return {"error": error}, status
 
     message: dict[str, Any] = {
         "role": "assistant",
@@ -2500,7 +2620,7 @@ async def _collect_chat_completion(
     }
     if usage is not None:
         body["usage"] = usage
-    return body
+    return body, 200
 
 
 # ---------------------------------------------------------------------------

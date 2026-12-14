@@ -36,6 +36,7 @@ import httpx
 import proxy
 from profile_loader import SamplingTable
 from routing import RouteDecision
+from tests.conftest import as_open
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +273,7 @@ class TestProxyMessagesAsContent:
         out of the model's input.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),
@@ -334,7 +335,7 @@ class TestProxyMessagesAsContent:
         when a NEW user turn begins.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture):
+        with patch("routes.open_chat_stream", new=as_open(capture)):
             response = await r1_client.post(
                 "/v1/chat/completions",
                 json={
@@ -379,7 +380,7 @@ class TestProxyMessagesAsContent:
         model later sees stays clean.
         """
         capture = _ToolCallCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification(intent="TOOL", tools_required=True)),
@@ -463,7 +464,7 @@ class TestToolCallThinkingDefault:
         the CHAT task table gives mode ``off``.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),
@@ -500,7 +501,7 @@ class TestToolCallThinkingDefault:
         tool presence no longer changes the mode.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification(
@@ -538,7 +539,7 @@ class TestToolCallThinkingDefault:
         control is injected into the payload.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),
@@ -578,7 +579,7 @@ class TestToolCallThinkingDefault:
         but stated explicitly for documentation).
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),
@@ -617,7 +618,7 @@ class TestToolCallThinkingDefault:
         ``high``; no thinking control is injected.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification(
@@ -647,7 +648,7 @@ class TestToolCallThinkingDefault:
         resolves to ``high``. Assertion changed with the mode table.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification(
@@ -677,7 +678,7 @@ class TestToolCallThinkingDefault:
         (the model is faster and cheaper without the preamble).
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -705,7 +706,7 @@ class TestToolCallThinkingDefault:
         of thinking even for non-tool tasks.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),
@@ -739,7 +740,7 @@ class TestToolCallThinkingDefault:
         # Turn 1: non-tool CODE request, classifier says tools not
         # required → opt-in
         capture_1 = _StreamCapture()
-        with patch("routes.stream_llm", new=capture_1), \
+        with patch("routes.open_chat_stream", new=as_open(capture_1)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification(
@@ -764,7 +765,7 @@ class TestToolCallThinkingDefault:
 
         # Turn 2: tool request in same conversation
         capture_2 = _StreamCapture()
-        with patch("routes.stream_llm", new=capture_2), \
+        with patch("routes.open_chat_stream", new=as_open(capture_2)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification(

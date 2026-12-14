@@ -27,7 +27,13 @@ from routes import (
     _parse_coding_answer,
     _resolve_session_id,
 )
-from tests.conftest import _NoOpCooling, _NoOpDatabase, _NoOpSystemd
+from tests.conftest import (
+    FakeChatStream,
+    as_open,
+    _NoOpCooling,
+    _NoOpDatabase,
+    _NoOpSystemd,
+)
 
 QUESTION = f"{_CODING_QUESTION_PREFIX} Coding task detected — route to OpenCode or the local code pathway (Professional)? Reply `opencode` or `local`."
 
@@ -194,7 +200,7 @@ class TestCodingDecisionGate:
     @pytest.mark.asyncio
     async def test_code_request_prompts_question(self, gate_client) -> None:
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),
@@ -257,7 +263,7 @@ class TestCodingDecisionGate:
     @pytest.mark.asyncio
     async def test_decision_answer_local_routes_professional(self, gate_client) -> None:
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),
@@ -290,7 +296,7 @@ class TestCodingDecisionGate:
         task prompts again).
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),
@@ -350,7 +356,7 @@ class TestCodingDecisionGate:
     @pytest.mark.asyncio
     async def test_opencode_caller_skips_gate(self, gate_client) -> None:
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture):
+        with patch("routes.open_chat_stream", new=as_open(capture)):
             response = await gate_client.post(
                 "/v1/chat/completions",
                 json={
@@ -373,7 +379,7 @@ class TestCodingDecisionGate:
     @pytest.mark.asyncio
     async def test_chat_intent_never_prompts(self, gate_client) -> None:
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -462,7 +468,7 @@ class TestCodingDecisionGate:
         """The evaluator only runs on fresh coding requests — a CHAT intent
         must never invoke it."""
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -502,7 +508,7 @@ class TestCodingDecisionGate:
             bridge_calls.append(text)
             yield ("text", "SHOULD_NOT_RUN")
 
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CODE")),
@@ -565,7 +571,7 @@ class TestCodeKeywordHeuristic:
     @pytest.mark.asyncio
     async def test_plain_chat_query_not_forced(self, gate_client) -> None:
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -596,7 +602,7 @@ class TestCodeKeywordHeuristic:
         first).
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -627,7 +633,7 @@ class TestInvalidInputInterception:
     @pytest.mark.asyncio
     async def test_gibberish_returns_clarification(self, gate_client) -> None:
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification(is_valid=False)),
@@ -656,7 +662,7 @@ class TestInvalidInputInterception:
         must intercept clear gibberish even when is_valid comes back True.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT", is_valid=True)),
@@ -681,7 +687,7 @@ class TestInvalidInputInterception:
         false ``is_valid=False`` on "help" must NOT block the request.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT", is_valid=False)),
@@ -707,7 +713,7 @@ class TestInvalidInputInterception:
         like noise but the professional is mid tool-chain.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("TOOL")),
@@ -752,7 +758,7 @@ class TestFactualKeywordHeuristic:
         without crashing on the NoOp database's cache surface.
         """
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -850,7 +856,7 @@ class TestClientDisconnectCancellation:
                 i += 1
                 await asyncio.sleep(0.01)
 
-        monkeypatch.setattr("routes.stream_llm", _endless_stream)
+        chat_stream = FakeChatStream(_endless_stream())
         db = _CancelDb()
         cooler = _CancelCooler()
         state = types.SimpleNamespace(
@@ -862,6 +868,7 @@ class TestClientDisconnectCancellation:
             fwd_headers={}, job_id="job-1", project_id="general",
             processed_messages=[{"role": "user", "content": "x"}],
             requested_model="auto", hardware_path="gpu",
+            chat_stream=chat_stream,
         )
 
         async def consume() -> None:
@@ -901,7 +908,7 @@ class TestClientDisconnectCancellation:
                 }]}
                 await asyncio.sleep(0.01)
 
-        monkeypatch.setattr("routes.stream_llm", _endless_stream)
+        chat_stream = FakeChatStream(_endless_stream())
         db = _CancelDb()
         cooler = _CancelCooler()
         state = types.SimpleNamespace(
@@ -913,6 +920,7 @@ class TestClientDisconnectCancellation:
             fwd_headers={}, job_id="job-2", project_id="general",
             processed_messages=[{"role": "user", "content": "x"}],
             requested_model="auto", hardware_path="gpu",
+            chat_stream=chat_stream,
         )
 
         # Consume the triage chunk + one model chunk, then close the
@@ -940,7 +948,7 @@ class TestEmbeddedCommandFalsePositive:
     @pytest.mark.asyncio
     async def test_tool_result_with_opencode_path_does_not_route(self, gate_client) -> None:
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -995,7 +1003,7 @@ class TestEmbeddedCommandFalsePositive:
             "lives at /home/user/opencode-workspace/serve-config.opencode.jsonc. "
             "Implement the fix."
         )
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch("routes.opencode_chat_stream_resilient", new=_fake_bridge):
             response = await gate_client.post(
                 "/v1/chat/completions",
@@ -1041,7 +1049,7 @@ class TestEmbeddedOpencodeCommand:
             seen.append(text)
             yield ("text", "ok")
 
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CODE")),
@@ -1089,7 +1097,7 @@ class TestCachedDecisionFollowUp:
         _coding_decision_state(proxy.app)[sid] = "professional"
 
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -1294,7 +1302,7 @@ class TestKeywordHeuristicsTightened:
         assert any(kw in "compare transformer architectures" for kw in SCHOLAR_KEYWORDS)
 
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -1333,7 +1341,7 @@ class TestLowDifficultyNoPrompt:
 
     async def _send(self, gate_client, content: str) -> str:
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CODE")),
@@ -1386,7 +1394,7 @@ class TestLowDifficultyNoPrompt:
             bridge_calls.append(text)
             yield ("text", "SHOULD_NOT_RUN")
 
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CODE")),
@@ -1427,7 +1435,7 @@ class TestMicroInputGuard:
 
     async def _send(self, gate_client, content: str) -> str:
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CODE")),

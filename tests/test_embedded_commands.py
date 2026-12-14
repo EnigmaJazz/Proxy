@@ -24,6 +24,7 @@ import pytest_asyncio
 
 import proxy
 from fastapi.responses import JSONResponse
+from tests.conftest import as_open
 
 
 def _classification(*, project_name: str = "general") -> dict[str, Any]:
@@ -143,7 +144,7 @@ class TestClassificationProjectNameFlowsThrough:
     async def test_project_name_is_used_not_general(self, cmd_client) -> None:
         capture = _StreamCapture()
         mock_get_project = AsyncMock(return_value="proj-1")
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification(project_name="myproject")),

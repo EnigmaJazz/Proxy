@@ -1,0 +1,389 @@
+"""S6/C2: know the upstream status before a response, retry in a controlled way.
+
+The transport doubles here are in-process only: no test contacts a real port.
+"""
+from __future__ import annotations
+
+import types
+from typing import Any, AsyncIterator, Optional
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+import pytest_asyncio
+
+import llm
+from llm import (
+    MAX_RETRIES,
+    RETRY_AFTER_MAX_S,
+    RETRY_DELAY,
+    UpstreamHTTPError,
+    UpstreamUnavailableError,
+    open_chat_stream,
+)
+from tests.conftest import (
+    FakeChatStream,
+    _NoOpCooling,
+    _NoOpDatabase,
+    _NoOpSystemd,
+    as_open,
+)
+
+import proxy
+import routes
+
+
+_UPSTREAM_URL = "http://upstream.test/v1/chat/completions"
+_SSE_BODY = b'data: {"choices":[]}\n\ndata: [DONE]\n\n'
+
+
+class _ScriptedTransport(httpx.AsyncBaseTransport):
+    """Return scripted responses; the last step repeats on further calls."""
+
+    def __init__(self, steps: list[tuple[int, bytes, dict[str, str]]]) -> None:
+        self.steps = steps
+        self.calls = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.calls += 1
+        status, body, extra = self.steps[min(self.calls - 1, len(self.steps) - 1)]
+        return httpx.Response(status, content=body, headers=extra, request=request)
+
+
+def _install_client(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: httpx.AsyncBaseTransport,
+) -> None:
+    """Route llm's httpx client through an in-process transport."""
+    real_client = httpx.AsyncClient
+
+    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", factory)
+
+
+def _record_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Capture llm's retry delays without actually waiting."""
+    delays: list[float] = []
+
+    async def _sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    monkeypatch.setattr(llm, "asyncio", types.SimpleNamespace(sleep=_sleep))
+    return delays
+
+
+@pytest.mark.asyncio
+async def test_http_400_raises_without_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = _ScriptedTransport([(400, b'{"error":"bad request"}', {})])
+    _install_client(monkeypatch, transport)
+
+    with pytest.raises(UpstreamHTTPError) as caught:
+        await open_chat_stream(
+            endpoint="professional", payload={"messages": []}, api_url=_UPSTREAM_URL,
+        )
+
+    assert caught.value.status_code == 400
+    assert "bad request" in caught.value.body
+    assert caught.value.retry_after is None
+    assert transport.calls == 1
+
+
+@pytest.mark.parametrize("status", [409, 429, 503])
+@pytest.mark.asyncio
+async def test_retryable_status_retries_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    transport = _ScriptedTransport([
+        (status, b"busy", {"Retry-After": "2"}),
+        (200, _SSE_BODY, {}),
+    ])
+    _install_client(monkeypatch, transport)
+    delays = _record_sleep(monkeypatch)
+
+    stream = await open_chat_stream(
+        endpoint="professional", payload={"messages": []}, api_url=_UPSTREAM_URL,
+    )
+    chunks = [chunk async for chunk in stream]
+    await stream.aclose()
+
+    assert transport.calls == 2
+    assert delays == [2.0]
+    assert chunks == [{"choices": []}]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_above_max_does_not_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _ScriptedTransport([
+        (429, b"slow down", {"Retry-After": "999"}),
+        (200, _SSE_BODY, {}),
+    ])
+    _install_client(monkeypatch, transport)
+    delays = _record_sleep(monkeypatch)
+
+    with pytest.raises(UpstreamHTTPError) as caught:
+        await open_chat_stream(
+            endpoint="professional", payload={"messages": []}, api_url=_UPSTREAM_URL,
+        )
+
+    assert caught.value.status_code == 429
+    assert caught.value.retry_after == 999.0
+    assert transport.calls == 1
+    assert delays == []
+
+
+@pytest.mark.asyncio
+async def test_retry_after_is_capped_at_30_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _ScriptedTransport([
+        (503, b"busy", {"Retry-After": "60"}),
+        (200, _SSE_BODY, {}),
+    ])
+    _install_client(monkeypatch, transport)
+    delays = _record_sleep(monkeypatch)
+
+    stream = await open_chat_stream(
+        endpoint="professional", payload={"messages": []}, api_url=_UPSTREAM_URL,
+    )
+    await stream.aclose()
+
+    assert transport.calls == 2
+    assert delays == [RETRY_AFTER_MAX_S]
+
+
+@pytest.mark.asyncio
+async def test_http_500_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = _ScriptedTransport([(500, b"server error", {})])
+    _install_client(monkeypatch, transport)
+    delays = _record_sleep(monkeypatch)
+
+    with pytest.raises(UpstreamHTTPError) as caught:
+        await open_chat_stream(
+            endpoint="professional", payload={"messages": []}, api_url=_UPSTREAM_URL,
+        )
+
+    assert caught.value.status_code == 500
+    assert transport.calls == 1
+    assert delays == []
+
+
+@pytest.mark.asyncio
+async def test_connect_error_exhausts_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FailingTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            self.calls += 1
+            raise httpx.ConnectError("connection refused")
+
+    transport = _FailingTransport()
+    _install_client(monkeypatch, transport)
+    delays = _record_sleep(monkeypatch)
+
+    with pytest.raises(UpstreamUnavailableError) as caught:
+        await open_chat_stream(
+            endpoint="professional", payload={"messages": []}, api_url=_UPSTREAM_URL,
+        )
+
+    assert caught.value.reason == "connect"
+    assert transport.calls == MAX_RETRIES
+    assert delays == [RETRY_DELAY] * (MAX_RETRIES - 1)
+
+
+class _RecordingDb(_NoOpDatabase):
+    """No-op database that records failed jobs."""
+
+    def __init__(self) -> None:
+        self.failed: list[str] = []
+
+    async def fail_job(self, job_id: str, *args: Any, **kwargs: Any) -> None:
+        self.failed.append(job_id)
+
+
+@pytest_asyncio.fixture
+async def upstream_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[Any, _RecordingDb]]:
+    """ASGI client with stubbed state and a deterministic LANE-A classifier."""
+    db = _RecordingDb()
+    proxy.app.state.database = db
+    proxy.app.state.systemd = _NoOpSystemd()
+    proxy.app.state.cooler = _NoOpCooling()
+    proxy.app.state.hardware = None
+    proxy.app.state.active_heavy_model = None
+    proxy.app.state.active_priority = 3
+    proxy.app.state.requests_served = 0
+    proxy.app.state.sampling_table = None
+    monkeypatch.setattr("routes.is_dream_process", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        "routes.classify_with_frontdesk",
+        AsyncMock(return_value={
+            "is_valid": True,
+            "intent": "CHAT",
+            "priority": 2,
+            "complexity": "low",
+            "project_name": "general",
+            "is_factual": False,
+            "tools_required": False,
+        }),
+    )
+    monkeypatch.setattr(
+        "routes._apply_coding_decision_gate", AsyncMock(return_value=None),
+    )
+    transport = httpx.ASGITransport(app=proxy.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client, db
+
+
+def _request(*, stream: bool = True) -> dict[str, Any]:
+    return {
+        "model": "auto",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": stream,
+    }
+
+
+_HEADERS = {"Authorization": "Bearer agent-key"}
+
+
+@pytest.mark.asyncio
+async def test_streaming_request_returns_upstream_status_as_json(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, db = upstream_client
+
+    async def _raise(**kwargs: Any) -> Optional[FakeChatStream]:
+        raise UpstreamHTTPError(400, '{"error":"bad model"}')
+
+    monkeypatch.setattr("routes.open_chat_stream", _raise)
+    response = await client.post(
+        "/v1/chat/completions", json=_request(), headers=_HEADERS,
+    )
+
+    assert response.status_code == 400
+    assert "text/event-stream" not in response.headers.get("content-type", "")
+    body = response.json()
+    assert body["error"]["type"] == "upstream_error"
+    assert "PolyStrata" in body["error"]["message"]
+    assert "bad model" in body["error"]["message"]
+    assert db.failed, "the enqueued job must be marked failed before returning"
+
+
+@pytest.mark.asyncio
+async def test_unavailable_upstream_returns_503_json(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, db = upstream_client
+
+    async def _raise(**kwargs: Any) -> Optional[FakeChatStream]:
+        raise UpstreamUnavailableError("connect")
+
+    monkeypatch.setattr("routes.open_chat_stream", _raise)
+    response = await client.post(
+        "/v1/chat/completions", json=_request(), headers=_HEADERS,
+    )
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"]["type"] == "service_unavailable"
+    assert "PolyStrata is not available on port" in body["error"]["message"]
+    assert db.failed
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_error_chunk_returns_matching_status(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _db = upstream_client
+
+    async def _error_chunks() -> AsyncIterator[dict[str, Any]]:
+        raise UpstreamHTTPError(400, "PolyStrata rejected the request")
+        yield {}  # pragma: no cover - makes this an async generator
+
+    async def _open(**kwargs: Any) -> FakeChatStream:
+        return FakeChatStream(_error_chunks())
+
+    monkeypatch.setattr("routes.open_chat_stream", _open)
+    response = await client.post(
+        "/v1/chat/completions", json=_request(stream=False), headers=_HEADERS,
+    )
+
+    assert response.status_code == 400
+    assert "text/event-stream" not in response.headers.get("content-type", "")
+    body = response.json()
+    assert body["error"]["status"] == 400
+    assert "PolyStrata rejected the request" in body["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_open_stream_still_returns_full_sse_flow(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _db = upstream_client
+
+    async def _capture(**kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+        yield {
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": "hello"},
+                "finish_reason": "stop",
+            }],
+        }
+
+    monkeypatch.setattr("routes.open_chat_stream", as_open(_capture))
+    response = await client.post(
+        "/v1/chat/completions", json=_request(), headers=_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers.get("content-type", "")
+    assert "hello" in response.text
+    assert "data: [DONE]" in response.text
+
+
+@pytest.mark.asyncio
+async def test_collector_maps_error_status_and_defaults_to_200() -> None:
+    from routes import _collect_chat_completion
+
+    async def _with_status() -> AsyncIterator[str]:
+        yield 'data: {"error": {"status": 418, "message": "teapot"}}\n\n'
+
+    body, status = await _collect_chat_completion(_with_status())
+    assert status == 418
+    assert body["error"]["message"] == "teapot"
+
+    async def _without_status() -> AsyncIterator[str]:
+        yield 'data: {"error": {"status": 200, "message": "plain"}}\n\n'
+
+    _body, status = await _collect_chat_completion(_without_status())
+    assert status == 200
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_response_carries_retry_after(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _db = upstream_client
+
+    async def _raise(**kwargs: Any) -> Optional[FakeChatStream]:
+        raise UpstreamHTTPError(429, "busy", retry_after=7.9)
+
+    monkeypatch.setattr("routes.open_chat_stream", _raise)
+    response = await client.post(
+        "/v1/chat/completions", json=_request(), headers=_HEADERS,
+    )
+
+    assert response.status_code == 429
+    assert response.headers.get("Retry-After") == "7"
+    assert response.json()["error"]["type"] == "rate_limited"

@@ -23,7 +23,7 @@ import proxy
 from constants import PROJECT_ROOT
 from profile_loader import SAMPLING_FIELDS, SamplingTable, load_model_profiles
 from routing import resolve_effective_mode
-from tests.conftest import _NoOpCooling, _NoOpDatabase, _NoOpSystemd
+from tests.conftest import as_open, _NoOpCooling, _NoOpDatabase, _NoOpSystemd
 
 OFF_ROW: dict[str, float] = {
     "temperature": 0.7,
@@ -372,7 +372,7 @@ async def _run_post(
     }
     body.update(body_extra or {})
     headers = {"Authorization": "Bearer agent-key", **(headers_extra or {})}
-    with patch("routes.stream_llm", new=capture), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
          patch("routes.classify_with_frontdesk", new=AsyncMock(return_value=_classification(intent))), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=dream)):
         response = await client.post("/v1/chat/completions", json=body, headers=headers)

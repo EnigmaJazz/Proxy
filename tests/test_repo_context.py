@@ -276,6 +276,7 @@ class TestRepoContextWire:
     ) -> str:
         from unittest.mock import AsyncMock, patch
 
+        from tests.conftest import as_open
         from tests.test_image_downscale import _StreamCapture
 
         body: dict[str, Any] = {
@@ -288,7 +289,7 @@ class TestRepoContextWire:
         if tools:
             body["tools"] = tools
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), patch(
+        with patch("routes.open_chat_stream", new=as_open(capture)), patch(
             "routes._repo_context_block", return_value="REPO-BLOCK-MARKER",
         ), patch(
             "routes.is_dream_process", new=AsyncMock(return_value=dream),

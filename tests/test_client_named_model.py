@@ -21,6 +21,7 @@ import pytest_asyncio
 import proxy
 from profile_loader import SamplingTable
 from routing import RouteDecision
+from tests.conftest import as_open
 
 
 # ---------------------------------------------------------------------------
@@ -168,7 +169,7 @@ class TestClientNamedModel:
         """Contract 1: ``model='coder'`` → ``stream_llm(endpoint='coder')``."""
         _install_profiles()
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),
@@ -199,7 +200,7 @@ class TestClientNamedModel:
         """Contract 2: client sampling params forwarded verbatim (R1/R7)."""
         _install_profiles()
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),
@@ -235,7 +236,7 @@ class TestClientNamedModel:
         """Contract 3: ``model='auto'`` applies the mode sampling set."""
         _install_profiles()
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),

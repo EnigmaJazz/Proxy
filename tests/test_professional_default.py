@@ -16,6 +16,7 @@ import proxy
 import routes
 from profile_loader import SamplingTable
 from routing import RouteDecision, resolve_route_for_lane_a
+from tests.conftest import as_open
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +302,7 @@ class TestIntegration:
     async def test_auto_chat_applies_professional_chat_profile(self, pd_client) -> None:
         """Scenario-1: auto CHAT → Professional with chat profile values."""
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -330,7 +331,7 @@ class TestIntegration:
     async def test_auto_tool_applies_professional_code_profile(self, pd_client) -> None:
         """Scenario-2: auto TOOL → Professional with code profile values."""
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("TOOL", tools_required=True)),
@@ -360,7 +361,7 @@ class TestIntegration:
     async def test_auto_code_applies_professional_code_profile(self, pd_client) -> None:
         """Scenario-3: auto CODE → Professional with code profile values."""
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CODE")),
@@ -389,7 +390,7 @@ class TestIntegration:
     async def test_explicit_professional_client_wins(self, pd_client) -> None:
         """Scenario-4: client names Professional and supplies sampling values."""
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -419,7 +420,7 @@ class TestIntegration:
     async def test_explicit_chatter_opt_in(self, pd_client) -> None:
         """Scenario-5: client names chatter → chatter is used."""
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CHAT")),
@@ -441,7 +442,7 @@ class TestIntegration:
     async def test_explicit_coder_opt_in(self, pd_client) -> None:
         """Scenario-5: client names coder → coder is used."""
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("TOOL", tools_required=True)),
@@ -464,7 +465,7 @@ class TestIntegration:
     async def test_explicit_specialist_opt_in(self, pd_client) -> None:
         """Scenario-6: client names coder with sampling values."""
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification("CODE")),
@@ -604,6 +605,8 @@ class TestQueueLifecycle:
             yield "data: [DONE]\n\n"
 
         with patch(
+            "routes.open_chat_stream", new=as_open(_StreamCapture()),
+        ), patch(
             "routes.classify_with_frontdesk",
             new=AsyncMock(return_value=_classification("CHAT")),
         ), patch(

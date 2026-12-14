@@ -21,7 +21,7 @@ from context_governance import (
     apply_context_governance,
     strip_proxy_status,
 )
-from tests.conftest import _NoOpCooling, _NoOpDatabase, _NoOpSystemd
+from tests.conftest import as_open, _NoOpCooling, _NoOpDatabase, _NoOpSystemd
 from tests.test_r1_sse_format import _make_profile_table
 
 
@@ -450,7 +450,7 @@ class TestEndpointGovernance:
     ) -> tuple[Any, _StreamCapture]:
         capture = _StreamCapture()
         headers = {"Authorization": "Bearer agent-key", **(extra_headers or {})}
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
                  "routes.classify_with_frontdesk",
                  new=AsyncMock(return_value=_classification()),

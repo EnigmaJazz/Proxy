@@ -10,9 +10,9 @@ from __future__ import annotations
 import sys
 import types
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional
 
 import httpx
 import pytest
@@ -223,3 +223,47 @@ async def app_client() -> AsyncIterator[httpx.AsyncClient]:
     transport = httpx.ASGITransport(app=proxy.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         yield client
+
+
+class FakeChatStream:
+    """Async-iterator double for llm.ChatStream."""
+
+    def __init__(self, chunks: AsyncIterator[dict[str, Any]]) -> None:
+        self._chunks = chunks
+
+    def __aiter__(self) -> "FakeChatStream":
+        return self
+
+    async def __anext__(self) -> dict[str, Any]:
+        return await self._chunks.__anext__()
+
+    async def aclose(self) -> None:
+        closer = getattr(self._chunks, "aclose", None)
+        if closer is not None:
+            await closer()
+
+
+def as_open(
+    capture: Callable[..., AsyncIterator[dict[str, Any]]],
+) -> Callable[..., Awaitable[FakeChatStream]]:
+    """Adapt an existing async-generator stream_llm double to open_chat_stream."""
+
+    async def _open(
+        *,
+        endpoint: str,
+        payload: dict[str, Any],
+        port: int = 0,
+        headers: Optional[dict[str, str]] = None,
+        **kwargs: Any,
+    ) -> FakeChatStream:
+        return FakeChatStream(
+            capture(
+                endpoint=endpoint,
+                payload=payload,
+                port=port,
+                headers=headers,
+                **kwargs,
+            )
+        )
+
+    return _open

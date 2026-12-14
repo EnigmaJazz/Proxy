@@ -16,7 +16,7 @@ import pytest_asyncio
 
 import proxy
 from profile_loader import SAMPLING_FIELDS, SamplingTable
-from tests.conftest import _NoOpDatabase
+from tests.conftest import as_open, _NoOpDatabase
 
 
 _OFF_SAMPLING: dict[str, float] = {
@@ -128,7 +128,7 @@ def _params_replaced(events: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]
 async def test_dream_routes_to_professional_code_profile(dream_client: Any) -> None:
     """A dream request takes the dream fast-path and applies the code profile."""
     capture = _StreamCapture()
-    with patch("routes.stream_llm", new=capture), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -162,7 +162,7 @@ async def test_dream_params_replaced_only_lists_applied_fields(
     check no longer describes the event. The event also names the mode.
     """
     capture = _StreamCapture()
-    with patch("routes.stream_llm", new=capture), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -196,7 +196,7 @@ async def test_non_dream_chat_uses_chat_profile(dream_client: Any) -> None:
         "is_factual": False,
         "tools_required": False,
     }
-    with patch("routes.stream_llm", new=capture), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
          patch("routes.classify_with_frontdesk", new=AsyncMock(return_value=classification)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=False)):
         resp = await dream_client.post(
@@ -246,7 +246,7 @@ async def test_dream_forwards_tools_to_model(dream_client: Any) -> None:
             },
         }
     ]
-    with patch("routes.stream_llm", new=capture), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -331,7 +331,7 @@ async def test_native_tool_calls_not_double_emitted(dream_client: Any) -> None:
             }
 
     stream = _NativeToolStream()
-    with patch("routes.stream_llm", new=stream), \
+    with patch("routes.open_chat_stream", new=as_open(stream)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -446,7 +446,7 @@ async def test_dream_non_streaming_returns_json_chat_completion(
             }
 
     stream = _ToolAndContentStream()
-    with patch("routes.stream_llm", new=stream), \
+    with patch("routes.open_chat_stream", new=as_open(stream)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -489,7 +489,7 @@ async def test_stream_omitted_returns_json_chat_completion(
     path fires without an explicit ``stream: false``.
     """
     capture = _StreamCapture()
-    with patch("routes.stream_llm", new=capture), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",

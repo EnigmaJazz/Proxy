@@ -2538,14 +2538,38 @@ async def _collect_chat_completion(
                 usage = obj["usage"]
 
     if error is not None:
-        status = 200
+        # A mid-stream SSE error has no HTTP status line to map. Start at
+        # 502 so a non-dict error or an unknown type never surfaces as 200
+        # to a non-streaming client (S6/C2).
+        status = 502
         if isinstance(error, dict):
-            try:
-                candidate = int(error.get("status", 0))
-            except (TypeError, ValueError):
-                candidate = 0
-            if 400 <= candidate <= 599:
-                status = candidate
+            # An explicit numeric status in 400..599 keeps the precedence
+            # it has always had: it wins over every derived value below.
+            # Any other value is ignored so the map below applies.
+            for field in ("status", "status_code"):
+                try:
+                    explicit = int(error.get(field, 0))
+                except (TypeError, ValueError):
+                    continue
+                if 400 <= explicit <= 599:
+                    status = explicit
+                    break
+            else:
+                # Map the exact PolyStrata error values from
+                # serve/server.py `_chat_failed`; never sniff message words.
+                error_type = error.get("type")
+                error_code = error.get("code")
+                if (
+                    error_type == "rate_limit_error"
+                    or error_code == "queue_wait_timeout"
+                ):
+                    status = 429
+                elif error_type == "model_busy":
+                    status = 409
+                elif error_type == "invalid_request_error":
+                    status = 400
+                elif error_type == "server_error":
+                    status = 503
         return {"error": error}, status
 
     message: dict[str, Any] = {

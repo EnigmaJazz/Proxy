@@ -400,22 +400,77 @@ async def test_open_stream_still_returns_full_sse_flow(
     assert "data: [DONE]" in response.text
 
 
+def _error_stream(error: Any) -> AsyncIterator[str]:
+    """SSE string stream with one error data line for the JSON collector."""
+    line = f"data: {json.dumps({'error': error})}\n\n"
+
+    async def _stream() -> AsyncIterator[str]:
+        yield line
+
+    return _stream()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
+    [
+        ({"status": 418, "type": "server_error"}, 418),
+        ({"status_code": 409, "type": "server_error"}, 409),
+        ({"status": 200, "type": "unknown_error"}, 502),
+    ],
+)
 @pytest.mark.asyncio
-async def test_collector_maps_error_status_and_defaults_to_200() -> None:
+async def test_collector_explicit_status_fields_use_base_code_rule(
+    error: dict[str, Any], expected_status: int,
+) -> None:
+    """An explicit 400..599 wins; a 200 is ignored and the map applies."""
     from routes import _collect_chat_completion
 
-    async def _with_status() -> AsyncIterator[str]:
-        yield 'data: {"error": {"status": 418, "message": "teapot"}}\n\n'
+    body, status = await _collect_chat_completion(_error_stream(error))
+    assert status == expected_status
+    assert body["error"] == error
 
-    body, status = await _collect_chat_completion(_with_status())
-    assert status == 418
-    assert body["error"]["message"] == "teapot"
 
-    async def _without_status() -> AsyncIterator[str]:
-        yield 'data: {"error": {"status": 200, "message": "plain"}}\n\n'
+@pytest.mark.parametrize(
+    ("error", "expected_status"),
+    [
+        ({"type": "rate_limit_error"}, 429),
+        ({"type": "something_else", "code": "queue_wait_timeout"}, 429),
+        ({"type": "model_busy"}, 409),
+        ({"type": "invalid_request_error"}, 400),
+        ({"type": "server_error"}, 503),
+        ({"type": "unknown_error"}, 502),
+    ],
+)
+@pytest.mark.asyncio
+async def test_collector_maps_polystrata_error_type_to_status(
+    error: dict[str, Any], expected_status: int,
+) -> None:
+    from routes import _collect_chat_completion
 
-    _body, status = await _collect_chat_completion(_without_status())
-    assert status == 200
+    body, status = await _collect_chat_completion(_error_stream(error))
+    assert status == expected_status
+    assert body["error"] == error
+
+
+@pytest.mark.asyncio
+async def test_collector_explicit_200_is_ignored_in_favour_of_map() -> None:
+    from routes import _collect_chat_completion
+
+    error = {"type": "model_busy", "status": 200, "status_code": 201}
+    body, status = await _collect_chat_completion(_error_stream(error))
+    assert status == 409
+    assert body["error"] == error
+
+
+@pytest.mark.asyncio
+async def test_collector_non_dict_error_returns_502() -> None:
+    from routes import _collect_chat_completion
+
+    body, status = await _collect_chat_completion(
+        _error_stream("upstream exploded"),
+    )
+    assert status == 502
+    assert body["error"] == "upstream exploded"
 
 
 @pytest.mark.asyncio
@@ -638,3 +693,83 @@ async def test_stream_llm_unavailable_error_chunk_carries_503(
     assert errors, "the terminal SSE chunk must carry an error"
     assert errors[-1]["status"] == 503
     assert errors[-1]["type"] == "upstream_error"
+
+
+_MID_STREAM_ERROR = {
+    "error": {
+        "type": "rate_limit_error",
+        "code": "queue_wait_timeout",
+        "message": "Queue wait expired before generation started",
+    },
+}
+
+
+async def _queue_expiry_chunks() -> AsyncIterator[dict[str, Any]]:
+    """An upstream 200 stream that emits an SSE queue-expiry error after output."""
+    yield {
+        "choices": [{
+            "index": 0,
+            "delta": {"role": "assistant", "content": "partial"},
+            "finish_reason": None,
+        }],
+    }
+    yield dict(_MID_STREAM_ERROR)
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_upstream_error_is_relayed_without_replay(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The streaming client sees the error chunk; the request is not replayed."""
+    client, _db = upstream_client
+    opened: list[dict[str, Any]] = []
+
+    async def _open(**kwargs: Any) -> FakeChatStream:
+        opened.append(kwargs.get("payload") or {})
+        return FakeChatStream(_queue_expiry_chunks())
+
+    monkeypatch.setattr("routes.open_chat_stream", _open)
+    response = await client.post(
+        "/v1/chat/completions", json=_request(), headers=_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers.get("content-type", "")
+    errors = [
+        json.loads(line[len("data: "):])["error"]
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and '"error"' in line
+    ]
+    assert len(errors) == 1
+    assert errors[0]["type"] == "rate_limit_error"
+    assert errors[0]["code"] == "queue_wait_timeout"
+    assert "Queue wait expired" in errors[0]["message"]
+    assert len(opened) == 1, "a mid-stream error must not replay the request"
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_upstream_error_gives_non_streaming_client_error_status(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The non-streaming client gets 429 and the error body, never 200."""
+    client, _db = upstream_client
+    opened: list[dict[str, Any]] = []
+
+    async def _open(**kwargs: Any) -> FakeChatStream:
+        opened.append(kwargs.get("payload") or {})
+        return FakeChatStream(_queue_expiry_chunks())
+
+    monkeypatch.setattr("routes.open_chat_stream", _open)
+    response = await client.post(
+        "/v1/chat/completions", json=_request(stream=False), headers=_HEADERS,
+    )
+
+    assert response.status_code == 429
+    assert "text/event-stream" not in response.headers.get("content-type", "")
+    body = response.json()
+    assert body["error"]["type"] == "rate_limit_error"
+    assert body["error"]["code"] == "queue_wait_timeout"
+    assert "Queue wait expired" in body["error"]["message"]
+    assert len(opened) == 1

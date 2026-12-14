@@ -49,7 +49,6 @@ from constants import (
     FACTUAL_KEYWORDS,
     SCHOLAR_KEYWORDS,
     TOOL_KEYWORDS,
-    _HEAVY_MODEL_KEYS,
     MODEL_LABELS,
     OPENCODE_AGENT,
     OPENCODE_BRIDGE_DIRECTORY,
@@ -658,11 +657,9 @@ async def health_check(request: Request) -> JSONResponse:
     return JSONResponse({
         "status": "ok",
         "uptime_seconds": time.time() - state.server_start_ts,
-        "active_model": state.active_heavy_model or "none",
+        "active_model": "polystrata",
         "active_priority": state.active_priority,
         "requests_served": state.requests_served,
-        "gpu_occupied": state.systemd.is_gpu_occupied()
-        if state.systemd else False,
     })
 
 
@@ -1452,7 +1449,7 @@ async def chat_completions(request: Request) -> Response:
                 except (OSError, ValueError):
                     logger.exception("Failed to mark job %s failed", job_id)
             return err
-        stream_gen = _event_stream_with_model_startup(
+        stream_gen = _event_stream(
             state=state, app=request.app, route=route, payload=payload, fwd_headers={},
             job_id=job_id, project_id="soul",
             processed_messages=processed_messages,
@@ -1916,7 +1913,7 @@ async def chat_completions(request: Request) -> Response:
             except (OSError, ValueError):
                 logger.exception("Failed to mark job %s failed", job_id)
         return err
-    stream_gen = _event_stream_with_model_startup(
+    stream_gen = _event_stream(
         state=state,
         app=request.app,
         route=route,
@@ -2455,174 +2452,6 @@ async def _event_stream(
         state.active_priority = 3  # IDLE
         if db:
             await db.purge_stream_chunks(job_id)
-
-
-# ---------------------------------------------------------------------------
-# Model startup wrapper — starts heavy GPU models before streaming
-# ---------------------------------------------------------------------------
-
-async def _event_stream_with_model_startup(
-    state: "AppState",
-    app: FastAPI,
-    route: RouteDecision,
-    payload: dict[str, Any],
-    fwd_headers: dict[str, str],
-    job_id: str,
-    project_id: str,
-    processed_messages: list[dict[str, Any]],
-    requested_model: str,
-    hardware_path: str,
-    proxy_preamble: Optional[list[str]] = None,
-    client_named_model: bool = False,
-    session_id: str = "",
-    cache_query: str = "",
-    chat_stream: Optional[ChatStream] = None,
-) -> AsyncIterator[str]:
-    """
-    Wrapper around ``_event_stream`` that ensures heavy GPU models are
-    started and ready before attempting to stream.
-
-    For lightweight / CPU-resident models (chatter, frontdesk)
-    this is a passthrough — the model should already be running.  For
-    heavy GPU models (professional, coder, creative, scholar,
-    architect), this performs a hot-swap if the model is not already
-    the active heavy model, and streams a "loading" feedback message
-    to keep the frontend connection alive during cold start.
-
-    The backup version handled this inside queue_worker → manage_heavy_model
-    which ran systemd start + wait_for_port_readiness BEFORE streaming.
-    This wrapper brings the same behaviour to the direct-streaming path.
-    """
-    systemd = state.systemd
-    db = state.database
-    model_key = route.model_key
-
-    # Only intervene for heavy GPU models that may need cold-starting.
-    # CPU-resident and lightweight GPU models should already be running.
-    if model_key in _HEAVY_MODEL_KEYS and not route.is_cpu_fallback:
-        active_heavy = systemd.active_heavy_model
-        if active_heavy != model_key:
-            # ---- Model not running — start it with loading feedback ----------
-            label = MODEL_LABELS.get(model_key, model_key)
-
-            # Send loading feedback so the frontend doesn't timeout.
-            # Emitted as sentinel-prefixed delta.content (visible inline,
-            # stripped from the model-copy by strip_proxy_status).
-            loading_msg = (
-                f"🔃 [Proxy: Loading {label}, please wait..."
-                f"(cold start may take 30-120 seconds)]"
-            )
-            yield _make_status_chunk(loading_msg, kind="loading")
-
-            try:
-                # Before loading a heavy GPU model, stop any lightweight
-                # GPU models (chatter) that may occupy VRAM.
-                # The systemd.hot_swap() only stops the previous *heavy*
-                # model — chatter runs alongside and must be
-                # explicitly stopped to free VRAM for the heavy model.
-                gpu_lightweights = ["chatter"]
-                for lw in gpu_lightweights:
-                    if await systemd.is_active(lw):
-                        logger.info(
-                            "Stopping lightweight GPU model '%s' "
-                            "to free VRAM for heavy model '%s'", lw, model_key,
-                        )
-                        await systemd.stop_service(lw)
-                        # Wait for VRAM to actually be released
-                        await asyncio.sleep(3)
-
-                # Now hot-swap to the target heavy model with VRAM freed.
-                # systemd.hot_swap() calls systemctl stop on the previous
-                # heavy model (if any), waits VRAM_RELEASE_DELAY, starts
-                # the new model, and waits for port readiness.
-                logger.info(
-                    "Starting heavy model '%s' before streaming (was: %s)",
-                    model_key, active_heavy,
-                )
-                await systemd.hot_swap(
-                    from_domain=active_heavy or "",
-                    to_domain=model_key,
-                )
-                # Port may have changed — update the route
-                new_port = await systemd.get_port(model_key)
-                route.port = new_port
-                logger.info(
-                    "Model '%s' ready on port %d — proceeding with stream",
-                    model_key, new_port,
-                )
-            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-                logger.exception("Failed to start heavy model '%s': %s", model_key, exc)
-                # Emit the error and bail — don't try to stream to a dead port
-                error_chunk = json.dumps({
-                    "error": {
-                        "message": (
-                            f"Proxy error: Failed to load {label}. "
-                            f"Please try again later or use a lighter model."
-                        ),
-                        "type": "proxy_model_load_error",
-                    },
-                })
-                yield f"data: {error_chunk}\n\n"
-                yield "data: [DONE]\n\n"
-                # The job was already enqueued — mark it failed so it
-                # never lingers active and re-processes on restart
-                # (2026-08-11).
-                if db is not None:
-                    try:
-                        await db.fail_job(job_id)
-                    except (OSError, ValueError):
-                        logger.exception("Failed to mark job %s failed", job_id)
-                return
-
-            # ---- Restore project-specific KV cache if available --------------
-            # This dramatically speeds up warm starts for project sessions
-            # by loading a pre-saved KV cache from NVMe.  Mirrors the
-            # manage_slot_cache behaviour from the backup's queue_worker.
-            if project_id and project_id != "general":
-                from llm import manage_slot_cache
-                cache_filename = f"{project_id}_{model_key}.bin"
-                try:
-                    await manage_slot_cache(route.port, "restore", cache_filename)
-                    cache_msg = (
-                        f"💾 [Proxy: Restored project cache "
-                        f"'{project_id}' for {label}]"
-                    )
-                    yield _make_status_chunk(cache_msg, kind="cache")
-                except httpx.HTTPError:
-                    logger.debug(
-                        "Cache restore skipped for %s (non-critical)",
-                        cache_filename,
-                    )
-
-    # ---- Delegate to the core streaming generator ---------------------------
-    async for chunk in _event_stream(
-        state=state,
-        app=app,
-        route=route,
-        payload=payload,
-        fwd_headers=fwd_headers,
-        job_id=job_id,
-        project_id=project_id,
-        processed_messages=processed_messages,
-        requested_model=requested_model,
-        hardware_path=hardware_path,
-        proxy_preamble=proxy_preamble,
-        client_named_model=client_named_model,
-        session_id=session_id,
-        cache_query=cache_query,
-        chat_stream=chat_stream,
-    ):
-        yield chunk
-
-    # ---- Save project-specific KV cache if heavy model ----------------------
-    if model_key in _HEAVY_MODEL_KEYS and project_id and project_id != "general":
-        from llm import manage_slot_cache
-        cache_filename = f"{project_id}_{model_key}.bin"
-        try:
-            await manage_slot_cache(route.port, "save", cache_filename)
-            logger.debug("Saved KV cache for project '%s' model '%s'", project_id, model_key)
-        except httpx.HTTPError:
-            logger.debug("Cache save failed for %s (non-critical)", cache_filename)
 
 
 async def _collect_chat_completion(

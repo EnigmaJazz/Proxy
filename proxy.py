@@ -75,7 +75,6 @@ from constants import (
     PROJECT_ROOT,
     DB_PATH,
     SENSOR_INTERVAL,
-    HEAVY_MODELS,
 )
 from database import Database
 from systemd import SystemdController
@@ -346,7 +345,6 @@ async def queue_worker(state: AppState) -> None:
         try:
             intent = job["intent"]
             failure_count = job["failure_count"]
-            systemd = state.systemd
 
             # ---- CHAT / TOOL intents are handled by direct streaming --------
             # The queue worker must NOT steal these jobs from the direct
@@ -367,63 +365,50 @@ async def queue_worker(state: AppState) -> None:
                 state.active_priority = 3
                 continue
 
-            # ---- Escalation matrix: failure_count → model tier ------------
+            # ---- failure_count=0: handled by the direct stream -------------
+            # The direct SSE path enqueues and serves these jobs itself.  The
+            # queue worker only marks them done so they cannot be dequeued
+            # again; it never starts, swaps or unloads a local model.
             if failure_count == 0:
-                target_model = intent  # First attempt: use classified intent
-            elif failure_count == 1:
-                target_model = "professional"  # Second attempt: 35B MoE
-                logger.info("Job %s escalated to professional (failure_count=1)", job["id"])
-            elif failure_count == 2:
-                target_model = "coder"  # Third attempt: 27B Dense
-                logger.info("Job %s escalated to coder (failure_count=2)", job["id"])
-            else:
-                # Max local tiers exhausted → route to cloud
                 logger.info(
-                    "Job %s escalated to cloud (failure_count=%d, local exhausted)",
-                    job["id"], failure_count,
+                    "Job %s skipped by queue worker (failure_count=0 "
+                    "— handled by direct stream)",
+                    job["id"],
                 )
-                messages = json.loads(job["messages_json"])
-                user_text = " ".join(
-                    m["content"] for m in messages if m.get("role") == "user"
-                )
-                if CLOUD_ESCALATION_BACKEND == "opencode":
-                    logger.info(
-                        "Job %s escalated to opencode (failure_count=%d, local exhausted)",
-                        job["id"], failure_count,
-                    )
-                    cloud_resp = await opencode_escalation(failure_count, user_text)
-                else:
-                    cloud_resp = await openrouter_cloud_escalation(failure_count, user_text)
                 await db.complete_job(
                     job["id"],
-                    finish_reason="cloud_escalation",
-                    full_content=cloud_resp,
+                    finish_reason="stop",
+                    full_content="",
                 )
                 state.active_priority = 3
                 continue
 
-            # Normalize to a known model key
-            if target_model not in systemd._port_cache:
-                # Default to professional if the model is unknown
-                target_model = "professional"
-
-            # ---- Hot-swap if needed -----------------------------------------
-            # Liveness-probed: when the recorded state says the target is
-            # already active, the port is probed first — an external stop
-            # (unlock.sh ``systemctl isolate``) can kill the service while
-            # the record stays stale, and without the probe the job would
-            # stream to a dead port (2026-08-12, 1.5h of non-restart).
-            await _ensure_heavy_model_serving(systemd, target_model, state)
-
-            # ---- This is a queued job — update DB state and stream ----------
-            # For now, queued jobs complete in the queue worker
-            # Full streaming support will come in a future iteration
+            # ---- failure_count >= 1: cloud escalation -----------------------
+            # No local model tier is tried: the one PolyStrata unit is
+            # always serving and the queue worker never manages it.
+            logger.info(
+                "Job %s escalated to cloud (failure_count=%d)",
+                job["id"], failure_count,
+            )
+            messages = json.loads(job["messages_json"])
+            user_text = " ".join(
+                m["content"] for m in messages if m.get("role") == "user"
+            )
+            if CLOUD_ESCALATION_BACKEND == "opencode":
+                logger.info(
+                    "Job %s escalated to opencode (failure_count=%d)",
+                    job["id"], failure_count,
+                )
+                cloud_resp = await opencode_escalation(failure_count, user_text)
+            else:
+                cloud_resp = await openrouter_cloud_escalation(failure_count, user_text)
             await db.complete_job(
                 job["id"],
-                finish_reason="stop",
-                full_content=job.get("partial_content", ""),
+                finish_reason="cloud_escalation",
+                full_content=cloud_resp,
             )
-            logger.info("Job %s completed", job["id"])
+            state.active_priority = 3
+            continue
 
         except Exception:  # noqa: BLE001 — queue-worker boundary (AGENTS.md
         # rule 10): a catch-all here keeps one bad job from killing the worker
@@ -435,92 +420,6 @@ async def queue_worker(state: AppState) -> None:
 
         finally:
             state.active_priority = 3  # IDLE
-            # Clean up: unload heavy model if queue is empty.
-            # Only unload for heavy GPU models — lightweight models
-            # (chatter) is handled by direct streaming and
-            # must not be disrupted by the queue worker.
-            if db:
-                pending = await db.get_pending_jobs()
-                if not pending and systemd:
-                    await _cleanup_idle_heavy(systemd, state)
-
-
-async def _ensure_heavy_model_serving(
-    systemd: SystemdController,
-    target_model: str,
-    state: AppState,
-) -> None:
-    """Ensure *target_model* is actually serving before a queued job streams.
-
-    The queue worker trusts ``systemd.active_heavy_model`` when deciding
-    whether a hot-swap is needed.  That record can go STALE: an external
-    stop (e.g. an ``unlock.sh`` ``systemctl isolate``) kills the service
-    while the proxy still believes it is loaded, so ``current_heavy ==
-    target_model`` skips the start and the job streams to a dead port
-    (2026-08-12 incident — llama-professional stayed down 1.5h).
-
-    When the recorded state says the target is already the active heavy
-    model, probe its port: a dead port means the record is stale, so the
-    model is treated as stopped and the hot-swap/start path runs.
-    Lightweight models are never probed or swapped (unchanged behavior).
-    """
-    if target_model not in HEAVY_MODELS:
-        return
-    current_heavy = systemd.active_heavy_model
-    needed_port = await systemd.get_port(target_model)
-
-    if current_heavy == target_model and not await systemd.probe_model_port(
-        needed_port,
-    ):
-        logger.warning(
-            "Recorded heavy model '%s' is not serving on port %d — "
-            "treating it as stopped and re-starting",
-            target_model, needed_port,
-        )
-        current_heavy = None
-
-    if current_heavy != target_model:
-        logger.info("Hot-swapping GPU from %s to %s", current_heavy, target_model)
-        await systemd.hot_swap(
-            from_domain=current_heavy or "",
-            to_domain=target_model,
-        )
-        state.active_heavy_model = target_model
-
-
-async def _cleanup_idle_heavy(
-    systemd: SystemdController,
-    state: AppState,
-) -> None:
-    """
-    Idle-queue cleanup for heavy GPU models.
-
-    Professional is the resident default; when it is active we keep it
-    loaded to avoid 30–120 second cold starts on the next default request.
-    Specialists are unloaded normally.  If the controller has lost track of
-    an externally started Professional, we reconcile by probing systemd and
-    keep it resident.  Fail-safe: any probe error skips destructive cleanup.
-    """
-    active = systemd.active_heavy_model
-    if active is None:
-        try:
-            if await systemd.is_active("professional"):
-                active = "professional"
-                systemd.active_heavy_model = active
-        except OSError:
-            logger.warning(
-                "Failed to probe professional service during idle cleanup; "
-                "skipping destructive unload as a fail-safe"
-            )
-            return
-
-    if active == "professional":
-        logger.info("Queue empty — Professional remains resident")
-        state.active_heavy_model = "professional"
-        return
-
-    await systemd.unload_all_heavy()
-    state.active_heavy_model = None
 
 
 # ---------------------------------------------------------------------------

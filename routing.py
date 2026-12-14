@@ -48,6 +48,7 @@ from constants import (
     FRONTEND_KEYS,
     IDE_PASSTHROUGH_HEADER,
     LOOP_LIMITS,
+    POLYSTRATA_PORT,
     ROUTE_MAP,
     _machine,
     _DREAM_FALLBACK_PHRASES,
@@ -567,13 +568,13 @@ async def evaluate_coding_task(
     user_text: str,
     model_port: int = 0,
 ) -> dict[str, Any]:
-    """Ask a local model to judge a coding task's difficulty and recommend a
-    route (opencode vs local).  Defaults to the professional model port
-    (the capable local code model); the caller may pass any port.  The 2B
-    frontdesk proved too weak for this judgment (it called a 12-file
-    refactor "low/local"), so the gate feeds professional.  Best-effort:
-    on any failure returns safe defaults (difficulty medium, recommendation
-    "local", reason "") so the coding gate still works.
+    """Ask the PolyStrata server to judge a coding task's difficulty and
+    recommend a route (opencode vs local).  Uses ``/v1/chat/completions``
+    on ``POLYSTRATA_PORT``; the caller may pass any port.  The 2B frontdesk
+    proved too weak for this judgment (it called a 12-file refactor
+    "low/local"), so the gate feeds professional.  Best-effort: on any
+    failure or a missed 15 s deadline it returns safe defaults (difficulty
+    medium, recommendation "local", reason "") so the gate still works.
     """
     defaults: dict[str, Any] = {
         "difficulty": "medium",
@@ -582,19 +583,21 @@ async def evaluate_coding_task(
     }
 
     try:
-        # Same endpoint pattern as classify_with_frontdesk: raw completions
-        # through the legacy /completion endpoint with JSON-GBNF enforcement.
-        from llm import call_model
+        # PolyStrata only serves /v1/chat/completions (S7).  The gate keeps
+        # its JSON contract through the prompt and the raw_decode below.
+        from llm import UpstreamHTTPError, UpstreamUnavailableError, call_llm
 
         full_prompt = _CODING_DIFFICULTY_PROMPT + "\n\nTask: " + user_text
-
-        content = await call_model(
-            port=model_port,
-            prompt=full_prompt,
-            profile="json_gbnf_difficulty",  # Enforce structured JSON output
-            max_tokens=256,
+        body = {
+            "messages": [{"role": "user", "content": full_prompt}],
+            "max_tokens": 256,
+            "reasoning_effort": "off",
+        }
+        port = model_port or POLYSTRATA_PORT
+        result = await asyncio.wait_for(
+            call_llm("professional", body, port=port), timeout=15.0,
         )
-        content = content.strip()
+        content = str(result["choices"][0]["message"]["content"]).strip()
 
         # Strip markdown fences if present (mirrors classify_with_frontdesk).
         if content.startswith("```"):
@@ -608,7 +611,22 @@ async def evaluate_coding_task(
         # Merge with defaults so all three keys are always present.
         assessment = {**defaults, **assessment}
 
-    except (httpx.HTTPError, json.JSONDecodeError, OSError):
+    except TimeoutError:
+        logger.warning(
+            "Coding task difficulty evaluation timed out — using defaults",
+        )
+        assessment = dict(defaults)
+    except (
+        httpx.HTTPError,
+        json.JSONDecodeError,
+        OSError,
+        ValueError,
+        AttributeError,
+        KeyError,
+        IndexError,
+        UpstreamHTTPError,
+        UpstreamUnavailableError,
+    ):
         logger.exception(
             "Coding task difficulty evaluation failed — using defaults"
         )
@@ -686,7 +704,7 @@ async def reclassify_with_professional(
     """
     defaults: dict[str, Any] = {}
     try:
-        from llm import call_model
+        from llm import UpstreamHTTPError, UpstreamUnavailableError, call_llm
 
         prompt = (
             "You are the proxy's reclassifier.  Given the request context "
@@ -705,10 +723,16 @@ async def reclassify_with_professional(
             "higher temperature; simple factual answers from zero thinking.\n"
             f"REQUEST CONTEXT:\n{user_text[:4000]}"
         )
-        port = model_port or 13109  # professional default port
-        text = await asyncio.wait_for(
-            call_model(port, prompt, max_tokens=256), timeout=15.0,
+        body = {
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 256,
+            "reasoning_effort": "off",
+        }
+        port = model_port or POLYSTRATA_PORT
+        chat_result = await asyncio.wait_for(
+            call_llm("professional", body, port=port), timeout=15.0,
         )
+        text = str(chat_result["choices"][0]["message"]["content"]).strip()
         payload = _safe_json_parse(text)
         if not isinstance(payload, dict):
             return defaults
@@ -737,7 +761,20 @@ async def reclassify_with_professional(
             if params:
                 result["parameters"] = params
         return result
-    except (httpx.HTTPError, OSError, ValueError, AttributeError):
+    except TimeoutError:
+        logger.warning("Professional reclassification timed out — using defaults")
+        return defaults
+    except (
+        httpx.HTTPError,
+        json.JSONDecodeError,
+        OSError,
+        ValueError,
+        AttributeError,
+        KeyError,
+        IndexError,
+        UpstreamHTTPError,
+        UpstreamUnavailableError,
+    ):
         return defaults
 
 def resolve_model(intent: str, is_lane_b: bool = False) -> str:

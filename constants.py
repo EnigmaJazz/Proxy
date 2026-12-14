@@ -742,6 +742,12 @@ IMAGE_DOWNSCALE_JPEG_QUALITY: int = 85         # re-encode quality
 IMAGE_DOWNSCALE_MAX_FETCH_BYTES: int = 10 * 1024 * 1024  # remote fetch cap (10 MiB)
 IMAGE_DOWNSCALE_FETCH_TIMEOUT: float = 5.0     # seconds for a remote image fetch
 
+# ---------------------------------------------------------------------------
+# Picture support (S5)
+# ---------------------------------------------------------------------------
+VISION_ENABLED: bool = True   # when false, a picture request gets a 400
+PICTURE_TOKEN_COST: int = 300  # token cost of one picture in the context check
+
 # TCP health-check timeout (seconds)
 TCP_TIMEOUT: float = 5.0
 

@@ -42,6 +42,7 @@ from constants import (
     ESTIMATED_CHARS_PER_TOKEN,
     MAX_TOOL_RESULT_CHARS,
     OFFLOAD_MAX_FILES,
+    PICTURE_TOKEN_COST,
     READ_FILE_RESULT_CHARS,
     SNIP_SAFETY_BUFFER_TOKENS,
     TOOL_RESULT_PREVIEW_CHARS,
@@ -280,16 +281,39 @@ def _input_budget(context_window: int, max_output_tokens: int) -> int:
     return max(0, context_window - reserve - SNIP_SAFETY_BUFFER_TOKENS)
 
 
+# A picture contributes a fixed token cost; its base64 payload is never
+# counted as text (2 MB of base64 would otherwise blow the 65,536 window).
+_INLINE_DATA_IMAGE_RE = re.compile(
+    r"data:image/[A-Za-z0-9.+-]+;base64,\s*[A-Za-z0-9+/=][A-Za-z0-9+/=\s]*"
+)
+
+
 def _estimate_tokens(message: dict[str, Any]) -> int:
     content = message.get("content")
     if isinstance(content, str):
-        return max(1, len(content) // ESTIMATED_CHARS_PER_TOKEN)
+        if not content:
+            return 0
+        stripped, pictures = _INLINE_DATA_IMAGE_RE.subn("", content)
+        tokens = pictures * PICTURE_TOKEN_COST
+        tokens += len(stripped) // ESTIMATED_CHARS_PER_TOKEN
+        return tokens if pictures else max(1, tokens)
     if isinstance(content, list):
-        total = sum(
-            len(str(part.get("text", ""))) if isinstance(part, dict) else len(str(part))
-            for part in content
-        )
-        return max(1, total // ESTIMATED_CHARS_PER_TOKEN)
+        tokens = 0
+        pictures = 0
+        for part in content:
+            if not isinstance(part, dict):
+                tokens += len(str(part)) // ESTIMATED_CHARS_PER_TOKEN
+                continue
+            if part.get("type") in ("image_url", "image"):
+                pictures += 1
+                tokens += PICTURE_TOKEN_COST
+                continue
+            text = part.get("text")
+            if text is not None:
+                tokens += len(str(text)) // ESTIMATED_CHARS_PER_TOKEN
+        if not content:
+            return 0
+        return tokens if pictures else max(1, tokens)
     return 1
 
 

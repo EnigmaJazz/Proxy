@@ -38,6 +38,8 @@ from starlette.background import BackgroundTask
 from constants import (
     OPENAI_FORWARD_FIELDS,
     MAX_STOP_SEQUENCES,
+    PICTURE_TOKEN_COST,
+    VISION_ENABLED,
     ALL_MODEL_KEYS,
     BRIDGE_MODEL_KEYS,
     POLYSTRATA_PORT,
@@ -491,6 +493,77 @@ def _request_has_image(messages: list[dict[str, Any]]) -> bool:
                 if ptype == "text" and "data:image/" in str(part.get("text") or ""):
                     return True
     return False
+
+
+# A picture part is valid only when its data URL has an image MIME type and a
+# non-empty base64 payload.  Malformed pictures are rejected before any
+# upstream call; well-formed ones pass through unchanged (S5 / Glass Pipe).
+_DATA_IMAGE_URL_RE = re.compile(
+    r"^data:image/[A-Za-z0-9.+-]+;base64,\s*[A-Za-z0-9+/=][A-Za-z0-9+/=\s]*$"
+)
+_DATA_IMAGE_CANDIDATE_RE = re.compile(r"data:image/[^\s\"'<>]+")
+
+
+def _picture_data_url_is_invalid(url: str) -> bool:
+    """True when a ``data:image/`` URL is not a base64 image data URL."""
+    return url.startswith("data:image/") and _DATA_IMAGE_URL_RE.fullmatch(url) is None
+
+
+def _validate_pictures(messages: list[dict[str, Any]]) -> Optional[str]:
+    """Return a short error for a malformed picture part, else ``None``.
+
+    Only the shape is checked; picture content is never rewritten here.  The
+    existing outbound downscale step in ``_govern_messages`` remains the only
+    transformation of a well-formed picture.
+    """
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            for candidate in _DATA_IMAGE_CANDIDATE_RE.findall(content):
+                if _picture_data_url_is_invalid(candidate.rstrip(".,;:!?)]}")):
+                    return "Invalid picture data URL"
+            continue
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "image_url":
+                image_url = part.get("image_url")
+                if not isinstance(image_url, dict):
+                    return "Malformed picture part: missing image_url"
+                url = image_url.get("url")
+                if not isinstance(url, str) or not url.strip():
+                    return "Malformed picture part: missing image_url.url"
+                if _picture_data_url_is_invalid(url.strip()):
+                    return "Invalid picture data URL"
+            elif ptype == "image":
+                source = part.get("source")
+                if not isinstance(source, dict):
+                    return "Malformed picture part: missing image source"
+                source_type = source.get("type")
+                if source_type not in ("base64", "url"):
+                    return "Malformed picture part: invalid image source.type"
+                if source_type == "base64":
+                    value = source.get("data")
+                    if not isinstance(value, str) or not value.strip():
+                        value = source.get("base64")
+                    if not isinstance(value, str) or not value.strip():
+                        return "Malformed picture part: missing image source.data"
+                else:
+                    value = source.get("url")
+                    if not isinstance(value, str) or not value.strip():
+                        return "Malformed picture part: missing image source.url"
+                    if _picture_data_url_is_invalid(value.strip()):
+                        return "Invalid picture data URL"
+            elif ptype == "text":
+                text = part.get("text")
+                if isinstance(text, str):
+                    for candidate in _DATA_IMAGE_CANDIDATE_RE.findall(text):
+                        if _picture_data_url_is_invalid(candidate.rstrip(".,;:!?)]}")):
+                            return "Invalid picture data URL"
+    return None
 
 
 def _resolve_session_id(messages: list[dict[str, Any]], app: FastAPI) -> str:
@@ -1041,6 +1114,32 @@ async def chat_completions(request: Request) -> Response:
     except json.JSONDecodeError:
         return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
 
+    messages: list[dict[str, Any]] = body.get("messages", [])
+    if not messages:
+        return JSONResponse({"error": "messages array required"}, status_code=400)
+
+    # ---- Picture validation, before stop checks or any classification ------
+    # A picture request is either rejected here (support off, or a malformed
+    # part) or passed on unchanged apart from the outbound downscale step.
+    if _request_has_image(messages):
+        if not VISION_ENABLED:
+            return JSONResponse(
+                {"error": {
+                    "message": "Picture input is disabled on this proxy",
+                    "type": "invalid_request_error",
+                }},
+                status_code=400,
+            )
+        picture_error = _validate_pictures(messages)
+        if picture_error is not None:
+            return JSONResponse(
+                {"error": {
+                    "message": picture_error,
+                    "type": "invalid_request_error",
+                }},
+                status_code=400,
+            )
+
     # ---- Stop validation, before classification, enqueue or upstream call --
     # PolyStrata accepts one string or a list of at most four strings. Keep
     # the client's value unchanged; never send proxy default stops here.
@@ -1069,10 +1168,6 @@ async def chat_completions(request: Request) -> Response:
                 }},
                 status_code=400,
             )
-
-    messages: list[dict[str, Any]] = body.get("messages", [])
-    if not messages:
-        return JSONResponse({"error": "messages array required"}, status_code=400)
 
     requested_model = body.get("model", "auto").lower()
     tools = body.get("tools", None)

@@ -139,8 +139,6 @@ class _NoOpSystemd:
     def __init__(self, *args, **kwargs) -> None:
         pass
 
-    active_heavy_model: str | None = None
-
     async def scan_models(self) -> list[dict[str, Any]]:
         return []
 
@@ -216,7 +214,6 @@ async def app_client() -> AsyncIterator[httpx.AsyncClient]:
     proxy.app.state.systemd = _NoOpSystemd()
     proxy.app.state.cooler = _NoOpCooling()
     proxy.app.state.hardware = None
-    proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
 

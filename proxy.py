@@ -126,8 +126,6 @@ class AppState:
         Monotonic timestamp of server start (for uptime calculation).
     active_priority : int
         Current active job priority (1=HIGH, 2=NORMAL, 3=IDLE).
-    active_heavy_model : str or None
-        Domain name of the currently active heavy GPU model.
     requests_served : int
         Total number of requests processed since startup.
     sampling_table : SamplingTable or None
@@ -147,7 +145,6 @@ class AppState:
         self.hardware: Optional[HardwareGovernor] = None
         self.server_start_ts: float = time.time()
         self.active_priority: int = 3  # IDLE
-        self.active_heavy_model: Optional[str] = None
         self.requests_served: int = 0
         self.sampling_table: Optional[SamplingTable] = None
         self.pause_task: Optional[asyncio.Task] = None
@@ -383,7 +380,24 @@ async def queue_worker(state: AppState) -> None:
                 state.active_priority = 3
                 continue
 
-            # ---- failure_count >= 1: cloud escalation -----------------------
+            # ---- failure_count 1 or 2: finish locally, no cloud call --------
+            # Only failure_count >= 3 may send the user's text to a cloud
+            # backend.  Early failures complete with any partial content and
+            # never reach opencode or openrouter.
+            if failure_count < 3:
+                logger.info(
+                    "Job %s completed locally (failure_count=%d, no cloud call)",
+                    job["id"], failure_count,
+                )
+                await db.complete_job(
+                    job["id"],
+                    finish_reason="stop",
+                    full_content=job.get("partial_content", ""),
+                )
+                state.active_priority = 3
+                continue
+
+            # ---- failure_count >= 3: cloud escalation -----------------------
             # No local model tier is tried: the one PolyStrata unit is
             # always serving and the queue worker never manages it.
             logger.info(

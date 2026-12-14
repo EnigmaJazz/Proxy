@@ -162,7 +162,6 @@ async def spy_client(
     proxy.app.state.systemd = spy
     proxy.app.state.cooler = _NoOpCooling()
     proxy.app.state.hardware = None
-    proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
     proxy.app.state.sampling_table = _make_profile_table()
@@ -246,12 +245,12 @@ class _OneShotDb:
 async def test_failed_job_reaches_cloud_without_local_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """failure_count >= 1 goes to the cloud path, not a local model."""
+    """failure_count >= 3 goes to the cloud path, not a local model."""
     job = {
         "id": "cloud-job",
         "intent": "CODE",
         "priority": 2,
-        "failure_count": 2,
+        "failure_count": 3,
         "messages_json": '[{"role": "user", "content": "do cloud work"}]',
         "partial_content": "",
     }
@@ -275,8 +274,54 @@ async def test_failed_job_reaches_cloud_without_local_model(
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    cloud.assert_awaited_once_with(2, "do cloud work")
+    cloud.assert_awaited_once_with(3, "do cloud work")
     assert db.completed is not None
     assert db.completed["finish_reason"] == "cloud_escalation"
     assert db.completed["full_content"] == "cloud answer"
+    assert spy.forbidden_calls() == [], spy.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_count", [1, 2])
+async def test_early_failure_completes_locally_without_cloud(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_count: int,
+) -> None:
+    """failure_count 1 or 2 finishes locally with partial content, no cloud."""
+    job = {
+        "id": f"local-job-{failure_count}",
+        "intent": "CODE",
+        "priority": 2,
+        "failure_count": failure_count,
+        "messages_json": '[{"role": "user", "content": "do local work"}]',
+        "partial_content": "partial local answer",
+    }
+    db = _OneShotDb(job)
+    spy = _SpySystemd()
+    state = proxy.AppState()
+    state.database = db
+    state.systemd = spy
+    state.active_priority = 2
+
+    opencode_cloud = AsyncMock(return_value="opencode answer")
+    openrouter_cloud = AsyncMock(return_value="openrouter answer")
+    monkeypatch.setattr("proxy.CLOUD_ESCALATION_BACKEND", "opencode")
+    monkeypatch.setattr("proxy.opencode_escalation", opencode_cloud)
+    monkeypatch.setattr("proxy.openrouter_cloud_escalation", openrouter_cloud)
+
+    task = asyncio.create_task(proxy.queue_worker(state))
+    for _ in range(200):
+        if db.completed is not None:
+            break
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    opencode_cloud.assert_not_awaited()
+    openrouter_cloud.assert_not_awaited()
+    assert db.completed is not None
+    assert db.completed["finish_reason"] == "stop"
+    assert db.completed["full_content"] == "partial local answer"
+    assert state.active_priority == 3
     assert spy.forbidden_calls() == [], spy.calls

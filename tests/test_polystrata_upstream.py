@@ -265,7 +265,6 @@ async def upstream_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tupl
     proxy.app.state.systemd = _NoOpSystemd()
     proxy.app.state.cooler = _NoOpCooling()
     proxy.app.state.hardware = None
-    proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
     proxy.app.state.sampling_table = None

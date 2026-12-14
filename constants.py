@@ -618,10 +618,6 @@ HEAVY_MODELS: set[str] = {"professional", "coder", "creative", "scholar", "archi
 # CPU-only models (always resident, never hot-swapped)
 CPU_MODELS: set[str] = {"frontdesk"}
 
-# Heavy model keys that may need cold-starting before streaming (includes
-# the always-on Chatter model, so it is a superset of HEAVY_MODELS).
-_HEAVY_MODEL_KEYS: set[str] = {"professional", "coder", "creative", "scholar", "architect", "chatter"}
-
 # Human-readable model labels for user-facing triage/status messages.
 # Single source of truth shared by _build_triage_message and the
 # cold-start feedback in the streaming path.
@@ -711,21 +707,8 @@ REQUEST_TIMEOUT: float = 300.0  # 5 minutes for long generations
 # Thermal monitor polling interval (seconds)
 SENSOR_INTERVAL: float = 3.0
 
-# ---------------------------------------------------------------------------
-# Professional model residency (keep-warm)
-#
-# The proxy keeps the professional model (35B MoE) LOADED on the 12 GB
-# GPU whenever the GPU is not serving another heavy model and not busy with
-# other heavy work (e.g. gaming/rendering), eliminating cold-start latency for
-# the most common route.  The thermal monitor drives the check cadence.
-# ---------------------------------------------------------------------------
-PROFESSIONAL_RESIDENT_ENABLED: bool = True     # kill toggle for residency
-PROFESSIONAL_RESIDENT_CHECK_S: float = 60.0    # how often the monitor checks
-# vram_used_gb >= this → GPU busy with OTHER work, so professional is not
-# (re)loaded on top of it.  An idle desktop holds about 0.6 GB; professional
-# itself fills most of the card, so a resident professional also reads as
-# busy, which is harmless (the check only gates a load).  The old 22.0 could
-# never be reached on the 12 GB card (2026-10-08 freeze).
+# Retained for the thermal-monitor test suite; the proxy no longer uses a
+# VRAM-busy threshold to load or reload a model service.
 GPU_BUSY_VRAM_GB: float = 3.0
 
 # ---------------------------------------------------------------------------

@@ -1798,12 +1798,6 @@ async def chat_completions(request: Request) -> Response:
 
     # ---- Update application state -------------------------------------------
     state.active_priority = route.priority
-    # Only update active_heavy_model for GPU routes — never clear to None
-    # when routing to a CPU-only model, because a heavy GPU model may still
-    # be actively streaming for an ongoing generation.  Clearing it would
-    # trigger cleanup logic that kills the in-progress stream.
-    if route.hardware_path == "gpu":
-        state.active_heavy_model = route.model_key
     state.requests_served += 1
 
     # ---- Resolve one effective mode and its sampling set -------------------

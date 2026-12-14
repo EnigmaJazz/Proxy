@@ -134,31 +134,13 @@ class _NoOpDatabase:
 
 
 class _NoOpSystemd:
-    """Fake systemd service manager that reports every model as ready."""
+    """Fake systemd that only resolves ports; no lifecycle surface."""
 
     def __init__(self, *args, **kwargs) -> None:
         pass
 
-    async def scan_models(self) -> list[dict[str, Any]]:
-        return []
-
     async def get_port(self, domain: str) -> int:
         return 13001
-
-    async def is_active(self, domain: str) -> bool:
-        return False
-
-    async def stop_service(self, domain: str) -> None:
-        pass
-
-    async def hot_swap(self, *args, **kwargs) -> None:
-        pass
-
-    async def unload_all_heavy(self) -> None:
-        pass
-
-    def is_gpu_occupied(self) -> bool:
-        return False
 
 
 class _NoOpCooling:

@@ -47,8 +47,6 @@ from constants import (
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
     SENSOR_INTERVAL,
-    PROFESSIONAL_RESIDENT_CHECK_S,
-    GPU_BUSY_VRAM_GB,
     _machine,
     _KINVER_HOME,
     metric_cpu_temp,
@@ -459,17 +457,15 @@ SHARED_ENV_FILE: str = _machine(
 async def arm_gpu_for_inference(
     target_service: str,
     target_port: int,
-    systemd: Optional[SystemdController] = None,  # injected to avoid import cycles
 ) -> None:
     """
     Prepare the physical GPU for optimal inference by:
     1. Pinning VRAM clocks via LACT (Headless_Pinned profile)
     2. Injecting backend-specific environment variables (ROCm / Vulkan)
-    3. Restarting the target model service
-    4. Waiting for port readiness
 
     Aborts silently if a graphical session (Wayland/Xorg) is active to
-    prevent display crashes.
+    prevent display crashes. The proxy never restarts or probes a model
+    service; the service is owned outside the proxy.
 
     Parameters
     ----------
@@ -477,9 +473,6 @@ async def arm_gpu_for_inference(
         The systemd service name (e.g. ``"llama-professional"``).
     target_port : int
         The TCP port the model will listen on.
-    systemd : SystemdController or None
-        If provided, used for restart + health probe.  If None, a
-        temporary controller is created.
     """
     # Abort if Wayland/Xorg is active — pinning VRAM would crash the display
     if not await asyncio.to_thread(is_system_headless):
@@ -526,21 +519,6 @@ async def arm_gpu_for_inference(
             await proc.communicate(input=env_config.encode())
             logger.info("Backend env written to %s", SHARED_ENV_FILE)
 
-        # 3. Restart the target service and wait for readiness
-        if systemd is not None:
-            await systemd.restart_service(
-                target_service.replace("llama-", "")
-            )
-            await systemd.wait_for_ready(target_port)
-        else:
-            # Fallback: direct restart
-            proc = await asyncio.create_subprocess_exec(
-                "systemctl", "restart", target_service,
-            )
-            await proc.communicate()
-            # Wait for port with a simple health check
-            await _wait_for_port(target_port)
-
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         logger.error("Failed to arm GPU: %s", exc)
 
@@ -564,27 +542,6 @@ async def _detect_backend(target_service: str) -> str:
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return "rocm"
-
-
-async def _wait_for_port(port: int, timeout: float = 30.0) -> None:
-    """
-    Simple TCP connect loop to wait for a port to become available.
-    Used as a fallback when SystemdController is not provided.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection("127.0.0.1", port),
-                timeout=1.0,
-            )
-            writer.close()
-            await writer.wait_closed()
-            logger.info("Port %d is active", port)
-            return
-        except (OSError, TimeoutError):
-            await asyncio.sleep(0.5)
-    logger.warning("Port %d did not become ready within %.1fs", port, timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -721,9 +678,6 @@ async def thermal_monitor_task(
     3. Updates Prometheus metrics.
     4. Triggers emergency system shutdown if any zone exceeds its
        critical limit.
-    5. Keeps the professional model resident on the GPU when it is free
-       (see ``systemd.ensure_professional_resident`` — checked every
-       ``PROFESSIONAL_RESIDENT_CHECK_S`` seconds).
 
     Runs forever until cancelled.  Designed to be spawned as an
     ``asyncio.Task`` during proxy startup.
@@ -735,11 +689,10 @@ async def thermal_monitor_task(
     interval : float
         Seconds between sensor polls (default from constants.SENSOR_INTERVAL).
     systemd : Optional[SystemdController]
-        Model service manager used for professional residency; ``None``
-        disables residency (tests, headless runs without systemd).
+        Accepted for call-site compatibility; no longer used. The proxy
+        never manages a model service.
     """
     cooldown_until: dict[str, float] = {}  # per-zone cooldown after crit warning
-    last_resident_check: float = 0.0  # monotonic — last residency attempt
 
     logger.info(
         "Thermal monitor started (interval=%.1fs, limits=%s)",
@@ -770,20 +723,6 @@ async def thermal_monitor_task(
             metric_gpu_used_vram_gb.set(gpu["vram_used_gb"])
             metric_ram_used_pct.set(ram)
 
-            # ---- Professional residency (keep-warm) -------------------------
-            # ensure_professional_resident never raises (systemctl failures are
-            # logged inside), so this cannot break the monitor loop.
-            now = time.monotonic()
-            if (
-                systemd is not None
-                and now - last_resident_check >= PROFESSIONAL_RESIDENT_CHECK_S
-            ):
-                last_resident_check = now
-                logger.debug(
-                    "Professional residency check (gpu_vram_used_gb=%.1f)",
-                    state.gpu_vram_used_gb,
-                )
-                await systemd.ensure_professional_resident(state.gpu_vram_used_gb)
             # ---- Thermal threshold enforcement -------------------------------
             # Only real temperature sensors belong in the zone map. RAM usage
             # percent is NOT a temperature and must never be compared against

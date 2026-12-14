@@ -37,7 +37,6 @@ import contextlib
 import json
 import os
 import re
-import time
 from collections.abc import Awaitable, Callable
 from typing import Optional, Any, AsyncIterator
 
@@ -661,89 +660,3 @@ async def openrouter_cloud_escalation(
             return f"[Cloud Escalation Network Error: {str(exc)}]"
 
 
-# ---------------------------------------------------------------------------
-# Slot cache management (NVMe persistence for llama.cpp KV caches)
-# ---------------------------------------------------------------------------
-
-async def clear_model_cache(port: int) -> None:
-    """
-    Wipe VRAM memory slots dynamically via the llama.cpp slots API.
-
-    Used when switching projects to ensure the new context starts fresh.
-    """
-    async with httpx.AsyncClient() as client:
-        try:
-            await client.post(
-                f"http://127.0.0.1:{port}/slots/0?action=erase",
-                timeout=5,
-            )
-        except httpx.HTTPError:
-            logger.debug("Failed to clear model cache on port %d (non-critical)", port)
-
-
-async def manage_slot_cache(
-    port: int,
-    action: str,
-    filename: str,
-) -> None:
-    """
-    Save or load a KV cache slot to/from NVMe disk.
-
-    Parameters
-    ----------
-    port : int
-        TCP port of the llama.cpp server.
-    action : str
-        ``"save"`` or ``"restore"``.
-    filename : str
-        Cache filename (project-specific, e.g. ``"myproject_coder.bin"``).
-    """
-    async with httpx.AsyncClient() as client:
-        try:
-            await client.post(
-                f"http://127.0.0.1:{port}/slots/0?action={action}",
-                json={"filename": filename},
-                timeout=10.0,
-            )
-        except httpx.HTTPError:
-            logger.debug(
-                "Slot cache %s failed on port %d (non-critical)",
-                action, port,
-            )
-
-
-# ---------------------------------------------------------------------------
-# Port readiness probe (used during model startup)
-# ---------------------------------------------------------------------------
-
-async def wait_for_port_readiness(port: int, timeout: float = 120.0) -> bool:
-    """
-    Poll ``http://127.0.0.1:{port}/health`` until the model responds
-    with HTTP 200, or the timeout expires.
-
-    Parameters
-    ----------
-    port : int
-        TCP port of the llama.cpp server.
-    timeout : float
-        Maximum seconds to wait.
-
-    Returns
-    -------
-    bool
-        True if the port became ready, False on timeout.
-    """
-    start = time.time()
-    async with httpx.AsyncClient() as client:
-        while time.time() - start < timeout:
-            try:
-                resp = await client.get(
-                    f"http://127.0.0.1:{port}/health",
-                    timeout=httpx.Timeout(1.0),
-                )
-                if resp.status_code == 200:
-                    return True
-            except httpx.HTTPError:
-                pass
-            await asyncio.sleep(0.5)
-    return False

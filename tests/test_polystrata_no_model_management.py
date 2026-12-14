@@ -325,3 +325,28 @@ async def test_early_failure_completes_locally_without_cloud(
     assert db.completed["full_content"] == "partial local answer"
     assert state.active_priority == 3
     assert spy.forbidden_calls() == [], spy.calls
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "start_service", "stop_service", "restart_service", "hot_swap",
+        "unload_all_heavy", "ensure_professional_resident",
+    ),
+)
+def test_real_systemd_controller_exposes_no_service_management(name: str) -> None:
+    """The production controller has no service-lifecycle attribute."""
+    import importlib
+    import sys
+
+    cached = sys.modules.get("systemd")
+    if cached is not None:
+        del sys.modules["systemd"]
+    try:
+        fresh = importlib.import_module("systemd")
+    finally:
+        if cached is not None:
+            sys.modules["systemd"] = cached
+
+    ctrl = fresh.SystemdController()  # type: ignore[attr-defined]
+    assert not hasattr(ctrl, name), name

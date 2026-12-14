@@ -193,11 +193,7 @@ class TestListModels:
         from tests.conftest import _NoOpSystemd
 
         systemd = _NoOpSystemd()
-
-        async def _forbidden_scan() -> list[dict[str, Any]]:
-            raise AssertionError("scan_models must not be called by /v1/models")
-
-        monkeypatch.setattr(systemd, "scan_models", _forbidden_scan)
+        assert not hasattr(systemd, "scan_models")
         monkeypatch.setattr(proxy.app.state, "systemd", systemd)
         response = await endpoint_client.get("/v1/models")
         assert response.status_code == 200

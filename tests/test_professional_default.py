@@ -32,19 +32,12 @@ class _FakeSystemd:
         port: int = 13001,
     ) -> None:
         self._occupied = occupied
-        self.active_heavy_model = active
         self._port = port
         self.ports_requested: list[str] = []
 
     async def get_port(self, domain: str) -> int:
         self.ports_requested.append(domain)
         return self._port
-
-    async def is_active(self, domain: str) -> bool:
-        return self.active_heavy_model == domain
-
-    def is_gpu_occupied(self) -> bool:
-        return self._occupied
 
 
 def _classification(

@@ -8,6 +8,7 @@ request with a client-visible 400 before any upstream call.  All requests use
 from __future__ import annotations
 
 import base64
+import json
 from collections.abc import AsyncIterator
 from typing import Any, Optional
 from unittest.mock import AsyncMock, patch
@@ -16,9 +17,11 @@ import httpx
 import pytest
 import pytest_asyncio
 
+import llm
 import proxy
 import routes
 from context_governance import _estimate_tokens
+from llm import UpstreamHTTPError
 from tests.conftest import as_open, _NoOpCooling, _NoOpDatabase, _NoOpSystemd
 from tests.test_r1_sse_format import _make_profile_table
 
@@ -90,15 +93,34 @@ class TestPictureTokenCost:
         ]}
         assert _estimate_tokens(message) == 300
 
-    def test_large_inline_base64_is_not_counted(self) -> None:
+    def test_large_inline_base64_string_is_counted_as_text(self) -> None:
+        # A data URL in a string is text, not a typed picture part. The full
+        # character length is counted; no picture cost is applied.
         text = "look " + "data:image/png;base64," + ("A" * (2 * 1024 * 1024))
         tokens = _estimate_tokens({"role": "user", "content": text})
-        assert tokens == 300 + len("look ") // 4
-        assert tokens < 1_000
+        assert tokens == len(text) // 4
 
-    def test_picture_only_string_is_300_not_1(self) -> None:
+    def test_picture_url_string_is_counted_as_text(self) -> None:
         message = {"role": "user", "content": _TINY_DATA_URL}
-        assert _estimate_tokens(message) == 300
+        assert _estimate_tokens(message) == len(_TINY_DATA_URL) // 4
+
+    def test_text_parts_sum_before_dividing(self) -> None:
+        # Four 2-char parts: 8//4 = 2. Per-part division gave 0 and then
+        # forced the whole message to the 1-token floor.
+        message = {"role": "user", "content": [
+            {"type": "text", "text": "ab"},
+            {"type": "text", "text": "cd"},
+            {"type": "text", "text": "ef"},
+            {"type": "text", "text": "gh"},
+        ]}
+        assert _estimate_tokens(message) == 2
+
+    def test_two_picture_parts_cost_600(self) -> None:
+        message = {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}},
+            {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+        ]}
+        assert _estimate_tokens(message) == 600
 
     def test_picture_part_plus_text(self) -> None:
         message = {"role": "user", "content": [
@@ -215,3 +237,151 @@ class TestPictureEndpoint:
         sent_user = next(m for m in capture.payload["messages"] if m["role"] == "user")
         assert sent_user["content"][1] == expected_part
         assert sent_user["content"][1]["image_url"]["detail"] == "high"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text", "vision"),
+        [
+            ("look at data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'></svg>", True),
+            ("look at data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'></svg>", False),
+            ("see data:image/png;base64,AAAA", True),
+            ("see data:image/png;base64,AAAA", False),
+        ],
+    )
+    async def test_text_that_mentions_a_data_url_reaches_stream(
+        self,
+        picture_client: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        text: str,
+        vision: bool,
+    ) -> None:
+        monkeypatch.setattr(routes, "VISION_ENABLED", vision)
+        capture = _Capture()
+        with patch("routes.open_chat_stream", new=as_open(capture)):
+            response = await picture_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": text}],
+                    "stream": True,
+                },
+                headers={"Authorization": "Bearer agent-key"},
+            )
+            body_text = (await response.aread()).decode()
+        assert response.status_code == 200, body_text
+        assert capture.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_local_path_picture_url_returns_400(self, picture_client: Any) -> None:
+        messages = [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "/tmp/pic.png"}},
+        ]}]
+        upstream = AsyncMock()
+        with patch("routes.open_chat_stream", new=upstream):
+            response = await picture_client.post(
+                "/v1/chat/completions",
+                json={"model": "auto", "messages": messages, "stream": True},
+                headers={"Authorization": "Bearer agent-key"},
+            )
+        assert response.status_code == 400
+        body = response.json()
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "data:image/" in body["error"]["message"]
+        upstream.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_upstream_400_reaches_client(self, picture_client: Any) -> None:
+        # Approach used: an open_chat_stream patch that raises
+        # UpstreamHTTPError(400, ...). No real socket is opened.
+        async def _raise_400(**kwargs: Any) -> Any:
+            raise UpstreamHTTPError(400, "picture rejected upstream")
+
+        with patch("routes.open_chat_stream", new=_raise_400):
+            response = await picture_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "auto",
+                    "messages": _picture_messages(),
+                    "stream": True,
+                },
+                headers={"Authorization": "Bearer agent-key"},
+            )
+        assert response.status_code == 400
+        body = response.json()
+        assert "400" in body["error"]["message"]
+        assert "picture rejected upstream" in body["error"]["message"]
+
+    @pytest.mark.asyncio
+    async def test_picture_body_reaches_fake_http_server_unchanged(
+        self, picture_client: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        seen: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                content=(
+                    'data: {"choices":[{"index":0,"delta":'
+                    '{"role":"assistant","content":"ok"},'
+                    '"finish_reason":"stop"}]}\n\n'
+                    "data: [DONE]\n\n"
+                ),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        # Fake HTTP server: a real httpx.MockTransport behind a monkeypatched
+        # llm.httpx.AsyncClient, so open_chat_stream sends a real request body.
+        real_client = httpx.AsyncClient
+        monkeypatch.setattr(
+            llm.httpx,
+            "AsyncClient",
+            lambda **kwargs: real_client(
+                transport=httpx.MockTransport(handler), **kwargs
+            ),
+        )
+        messages = _picture_messages()
+        expected_part = messages[0]["content"][1]
+        response = await picture_client.post(
+            "/v1/chat/completions",
+            json={"model": "auto", "messages": messages, "stream": True},
+            headers={"Authorization": "Bearer agent-key"},
+        )
+        body_text = (await response.aread()).decode()
+        assert response.status_code == 200, body_text
+        assert len(seen) == 1
+        sent_user = next(m for m in seen[0]["messages"] if m["role"] == "user")
+        assert expected_part in sent_user["content"]
+
+    @pytest.mark.asyncio
+    async def test_text_only_chat_works_with_vision_disabled(
+        self, picture_client: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(routes, "VISION_ENABLED", False)
+        capture = _Capture()
+        classification: dict[str, Any] = {
+            "is_valid": True,
+            "intent": "CHAT",
+            "priority": 2,
+            "complexity": "low",
+            "project_name": "general",
+            "is_factual": False,
+            "tools_required": False,
+        }
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
+             patch(
+                 "routes.classify_with_frontdesk",
+                 new=AsyncMock(return_value=classification),
+             ):
+            response = await picture_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": "Hello there"}],
+                    "stream": True,
+                },
+                headers={"Authorization": "Bearer agent-key"},
+            )
+            body_text = (await response.aread()).decode()
+        assert response.status_code == 200, body_text
+        assert capture.calls == 1

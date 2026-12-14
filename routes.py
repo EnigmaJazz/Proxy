@@ -38,7 +38,6 @@ from starlette.background import BackgroundTask
 from constants import (
     OPENAI_FORWARD_FIELDS,
     MAX_STOP_SEQUENCES,
-    PICTURE_TOKEN_COST,
     VISION_ENABLED,
     ALL_MODEL_KEYS,
     BRIDGE_MODEL_KEYS,
@@ -494,13 +493,40 @@ def _request_has_image(messages: list[dict[str, Any]]) -> bool:
     return False
 
 
-# A picture part is valid only when its data URL has an image MIME type and a
-# non-empty base64 payload.  Malformed pictures are rejected before any
-# upstream call; well-formed ones pass through unchanged (S5 / Glass Pipe).
+def _typed_picture_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return every typed picture part in ``messages``, in any role.
+
+    Only ``{"type": "image_url"}`` and ``{"type": "image"}`` parts count.
+    String content and ``type: "text"`` parts are ignored even when they
+    mention a data URL — mentioning an image in text is not a picture request.
+    Used for the vision switch and for picture validation; the looser
+    ``_request_has_image`` stays in place for the IMAGE routing bypass.
+    """
+    parts: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
+                parts.append(part)
+    return parts
+
+
+# A picture part is valid only when its URL is an image data URL or an
+# http(s) URL, and a data URL has a non-empty base64 payload. Malformed
+# pictures are rejected before any upstream call; well-formed ones pass
+# through unchanged (S5 / Glass Pipe).
 _DATA_IMAGE_URL_RE = re.compile(
     r"^data:image/[A-Za-z0-9.+-]+;base64,\s*[A-Za-z0-9+/=][A-Za-z0-9+/=\s]*$"
 )
-_DATA_IMAGE_CANDIDATE_RE = re.compile(r"data:image/[^\s\"'<>]+")
+_PICTURE_URL_PREFIXES: tuple[str, ...] = ("data:image/", "http://", "https://")
+_PICTURE_URL_ERROR = "Invalid picture URL: only data:image/, http:// or https:// are allowed"
+
+
+def _picture_url_scheme_is_invalid(url: str) -> bool:
+    """True when a picture URL is not an image data URL or an http(s) URL."""
+    return not url.startswith(_PICTURE_URL_PREFIXES)
 
 
 def _picture_data_url_is_invalid(url: str) -> bool:
@@ -509,59 +535,50 @@ def _picture_data_url_is_invalid(url: str) -> bool:
 
 
 def _validate_pictures(messages: list[dict[str, Any]]) -> Optional[str]:
-    """Return a short error for a malformed picture part, else ``None``.
+    """Return a short error for a malformed typed picture part, else ``None``.
 
-    Only the shape is checked; picture content is never rewritten here.  The
-    existing outbound downscale step in ``_govern_messages`` remains the only
-    transformation of a well-formed picture.
+    String content and ``type: "text"`` parts are ignored: a chat that merely
+    mentions a data URL in text is not a picture request. Only the shape of
+    typed picture parts is checked; the existing outbound downscale step in
+    ``_govern_messages`` remains the only transformation of a well-formed
+    picture.
     """
-    for msg in messages:
-        content = msg.get("content")
-        if isinstance(content, str):
-            for candidate in _DATA_IMAGE_CANDIDATE_RE.findall(content):
-                if _picture_data_url_is_invalid(candidate.rstrip(".,;:!?)]}")):
+    for part in _typed_picture_parts(messages):
+        ptype = part.get("type")
+        if ptype == "image_url":
+            image_url = part.get("image_url")
+            if not isinstance(image_url, dict):
+                return "Malformed picture part: missing image_url"
+            url = image_url.get("url")
+            if not isinstance(url, str) or not url.strip():
+                return "Malformed picture part: missing image_url.url"
+            url = url.strip()
+            if _picture_url_scheme_is_invalid(url):
+                return _PICTURE_URL_ERROR
+            if _picture_data_url_is_invalid(url):
+                return "Invalid picture data URL"
+        elif ptype == "image":
+            source = part.get("source")
+            if not isinstance(source, dict):
+                return "Malformed picture part: missing image source"
+            source_type = source.get("type")
+            if source_type not in ("base64", "url"):
+                return "Malformed picture part: invalid image source.type"
+            if source_type == "base64":
+                value = source.get("data")
+                if not isinstance(value, str) or not value.strip():
+                    value = source.get("base64")
+                if not isinstance(value, str) or not value.strip():
+                    return "Malformed picture part: missing image source.data"
+            else:
+                value = source.get("url")
+                if not isinstance(value, str) or not value.strip():
+                    return "Malformed picture part: missing image source.url"
+                value = value.strip()
+                if _picture_url_scheme_is_invalid(value):
+                    return _PICTURE_URL_ERROR
+                if _picture_data_url_is_invalid(value):
                     return "Invalid picture data URL"
-            continue
-        if not isinstance(content, list):
-            continue
-        for part in content:
-            if not isinstance(part, dict):
-                continue
-            ptype = part.get("type")
-            if ptype == "image_url":
-                image_url = part.get("image_url")
-                if not isinstance(image_url, dict):
-                    return "Malformed picture part: missing image_url"
-                url = image_url.get("url")
-                if not isinstance(url, str) or not url.strip():
-                    return "Malformed picture part: missing image_url.url"
-                if _picture_data_url_is_invalid(url.strip()):
-                    return "Invalid picture data URL"
-            elif ptype == "image":
-                source = part.get("source")
-                if not isinstance(source, dict):
-                    return "Malformed picture part: missing image source"
-                source_type = source.get("type")
-                if source_type not in ("base64", "url"):
-                    return "Malformed picture part: invalid image source.type"
-                if source_type == "base64":
-                    value = source.get("data")
-                    if not isinstance(value, str) or not value.strip():
-                        value = source.get("base64")
-                    if not isinstance(value, str) or not value.strip():
-                        return "Malformed picture part: missing image source.data"
-                else:
-                    value = source.get("url")
-                    if not isinstance(value, str) or not value.strip():
-                        return "Malformed picture part: missing image source.url"
-                    if _picture_data_url_is_invalid(value.strip()):
-                        return "Invalid picture data URL"
-            elif ptype == "text":
-                text = part.get("text")
-                if isinstance(text, str):
-                    for candidate in _DATA_IMAGE_CANDIDATE_RE.findall(text):
-                        if _picture_data_url_is_invalid(candidate.rstrip(".,;:!?)]}")):
-                            return "Invalid picture data URL"
     return None
 
 
@@ -1118,7 +1135,7 @@ async def chat_completions(request: Request) -> Response:
     # ---- Picture validation, before stop checks or any classification ------
     # A picture request is either rejected here (support off, or a malformed
     # part) or passed on unchanged apart from the outbound downscale step.
-    if _request_has_image(messages):
+    if _typed_picture_parts(messages):
         if not VISION_ENABLED:
             return JSONResponse(
                 {"error": {

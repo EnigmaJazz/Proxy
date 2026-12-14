@@ -163,6 +163,20 @@ class TestReclassifierChatCompletions:
         ):
             assert await reclassify_with_professional("hello") == {}
 
+    @pytest.mark.parametrize("status", [429, 503])
+    @pytest.mark.asyncio
+    async def test_busy_upstream_returns_empty_defaults(self, status: int) -> None:
+        """A busy upstream (429 and 503) returns empty defaults, so the frontdesk classification stands."""
+        from llm import UpstreamHTTPError
+
+        with patch(
+            "llm.call_llm",
+            new=AsyncMock(side_effect=UpstreamHTTPError(status, "busy", retry_after=1)),
+        ) as mock_call:
+            assert await reclassify_with_professional("hello") == {}
+
+        mock_call.assert_awaited_once()
+
     @pytest.mark.asyncio
     async def test_caller_cancellation_propagates(self) -> None:
         """A caller cancellation must not be swallowed by the reclassifier."""

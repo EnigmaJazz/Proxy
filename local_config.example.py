@@ -7,6 +7,8 @@ for YOUR machine.  The proxy falls back to safe generic defaults when
 Use generic placeholders here — never commit real absolute paths.
 """
 
+# GPU arm env file and SHARED_ENV_FILE were removed with model management; this example keeps only settings still read.
+
 # Kinver hub root (the parent directory that holds models/, prompts/, ...).
 KINVER_HOME: str = "/home/you/kinver-hub"
 
@@ -21,9 +23,6 @@ LOCAL_BIN_DIR: str = "/home/you/.local/bin"
 
 # Linuxbrew prefix (PATH entry for the serve).
 LINUXBREW_PREFIX: str = "/home/you/.linuxbrew"
-
-# Shared GPU-state env file written by the hardware monitor.
-SHARED_ENV_FILE: str = "/home/you/kinver-hub/gpu_state.env"
 
 # Fan-notify script invoked by the hardware monitor.
 NOTIFY_SCRIPT: str = "/home/you/ar-notify.sh"

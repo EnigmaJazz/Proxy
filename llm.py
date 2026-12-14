@@ -213,9 +213,15 @@ def _unavailable_reason(exc: Exception) -> str:
         return "timeout"
     if isinstance(exc, httpx.ConnectError):
         return "connect"
-    if isinstance(exc, httpx.RemoteProtocolError):
+    if isinstance(exc, httpx.ReadError):
+        return "read"
+    if isinstance(exc, httpx.WriteError):
+        return "write"
+    if isinstance(exc, httpx.ProtocolError):
         return "protocol"
-    return "os"
+    if isinstance(exc, OSError):
+        return "os"
+    return "transport"
 
 
 async def open_chat_stream(
@@ -308,12 +314,7 @@ async def open_chat_stream(
             else:
                 raise UpstreamHTTPError(status, err_text, retry_after)
 
-        except (
-            httpx.TimeoutException,
-            httpx.ConnectError,
-            httpx.RemoteProtocolError,
-            OSError,
-        ) as exc:
+        except (httpx.TransportError, OSError) as exc:
             reason = _unavailable_reason(exc)
             logger.warning(
                 "open_chat_stream attempt %d/%d failed (%s)",

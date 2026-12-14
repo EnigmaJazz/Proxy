@@ -736,8 +736,8 @@ async def list_models(request: Request) -> JSONResponse:
 #: injection (_repo_context_block).  The capture runs from stream
 #: generators (_opencode_task_response) that hold no app.state handle, so
 #: threading app state through would couple the task response to the
-#: FastAPI app — accepted project exception (2026-08-14, mirrors the
-#: prompt_cache F6 carve-out).  Small, per-process; dies with the process.
+#: FastAPI app.  Accepted project exception (2026-08-14).  Small,
+#: per-process; dies with the process.
 _RECENT_OPENCODE_WORK: list[dict[str, Any]] = []
 _MAX_RECENT_WORK = 2
 

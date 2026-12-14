@@ -4,6 +4,7 @@ The transport doubles here are in-process only: no test contacts a real port.
 """
 from __future__ import annotations
 
+import json
 import types
 from typing import Any, AsyncIterator, Optional
 from unittest.mock import AsyncMock
@@ -534,3 +535,106 @@ async def test_non_streaming_mid_stream_error_closes_stream_once(
 
     assert response.status_code == 502
     assert closes == ["closed"]
+
+
+@pytest.mark.parametrize("error_cls", [httpx.ReadError, httpx.WriteError])
+@pytest.mark.asyncio
+async def test_read_write_error_exhausts_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    error_cls: type[httpx.TransportError],
+) -> None:
+    """Read/write failures are transport errors, not raw 500 exceptions."""
+    class _FailingTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            self.calls += 1
+            raise error_cls("stream broke")
+
+    transport = _FailingTransport()
+    _install_client(monkeypatch, transport)
+    delays = _record_sleep(monkeypatch)
+
+    with pytest.raises(UpstreamUnavailableError) as caught:
+        await open_chat_stream(
+            endpoint="professional", payload={"messages": []}, api_url=_UPSTREAM_URL,
+        )
+
+    expected = "read" if error_cls is httpx.ReadError else "write"
+    assert caught.value.reason == expected
+    assert transport.calls == MAX_RETRIES
+    assert delays == [RETRY_DELAY] * (MAX_RETRIES - 1)
+
+
+@pytest.mark.parametrize("client_stream", [True, False])
+@pytest.mark.asyncio
+async def test_read_error_returns_503_json_not_500(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+    client_stream: bool,
+) -> None:
+    """Both streaming and non-streaming clients get a 503, never a 500."""
+    client, db = upstream_client
+
+    class _ReadErrorTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadError("upstream read failed")
+
+    _install_client(monkeypatch, _ReadErrorTransport())
+    _record_sleep(monkeypatch)
+
+    response = await client.post(
+        "/v1/chat/completions",
+        json=_request(stream=client_stream),
+        headers=_HEADERS,
+    )
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"]["type"] == "service_unavailable"
+    assert "PolyStrata is not available on port" in body["error"]["message"]
+    assert db.failed
+
+
+@pytest.mark.asyncio
+async def test_stream_llm_unavailable_error_chunk_carries_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stream_llm propagates UpstreamUnavailableError; _event_stream emits 503."""
+    class _ReadErrorTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadError("upstream read failed")
+
+    _install_client(monkeypatch, _ReadErrorTransport())
+    _record_sleep(monkeypatch)
+
+    from routing import RouteDecision
+
+    state = types.SimpleNamespace(
+        database=_RecordingDb(), systemd=None, cooler=None, active_priority=3,
+    )
+    route = RouteDecision(model_key="professional", port=18600)
+    lines = [
+        line
+        async for line in routes._event_stream(
+            state=state,
+            app=proxy.app,
+            route=route,
+            payload={"messages": [], "model": "professional"},
+            fwd_headers={},
+            job_id="read-error-job",
+            project_id="general",
+            processed_messages=[],
+            requested_model="auto",
+            hardware_path="gpu",
+        )
+    ]
+    errors = [
+        json.loads(line[6:])["error"]
+        for line in lines
+        if line.startswith("data: ") and '"error"' in line
+    ]
+    assert errors, "the terminal SSE chunk must carry an error"
+    assert errors[-1]["status"] == 503
+    assert errors[-1]["type"] == "upstream_error"

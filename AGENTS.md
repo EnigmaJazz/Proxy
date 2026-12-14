@@ -18,22 +18,24 @@ project-specific.
 - `routes.py` — chat-completions endpoint, parameter build, SSE streaming
 - `routing.py` — RouteDecision, ROUTE_MAP, resolve_route_for_lane_a, frontdesk classifier
 - `constants.py` — single source of truth for endpoints, hardware limits, field sets
-- `llm.py` — stream_llm, call_llm, chat-template translation
+- `llm.py` — `open_chat_stream`, `stream_llm`, `call_llm`, status-first upstream open, controlled retries
 - `database.py` — SQLite job queue (enqueue/complete/fail/stream chunks)
 - `cooling.py` — CoolingStateMachine (CPU/GPU IPC files for fans)
-- `systemd.py` — model service discovery + hotswap
+- `systemd.py` — port resolution only (`get_port`); the proxy never starts, stops or swaps a service
 - `tools/web_search.py` — native web search pipeline (SearXNG → Trafilatura → FlashRank)
 - `search_enrichment.py` — enrich thin frontend search_web results on the OUTBOUND copy
 - `opencode_bridge.py` — route requests to a headless opencode serve backend (`model: "opencode"`, `/opencode`, queue-worker escalation)
 - `tools.py` — legacy tool registry (shadowed by the `tools/` package; kept for reference)
-- `profile_loader.py` — ModelProfileTable (R17/R18)
-- `tools/sync_model_profiles.py` — filesystem-grounded profile scanner (R18)
+- `profile_loader.py` — `SamplingTable` loader for the hand-edited sampling table
+- `polystrata.service` — systemd unit template for the PolyStrata server; not installed or enabled by code
+- `scripts/` — operator helper CLIs (probe tools, opencode input detection)
 
 ## Hard rules
 
 1. **Glass Pipe Rule (R1)**: do not alter client message content, tool definitions, or
-   sampling parameters when the client picked the model. Proxy only fills gaps (e.g.
-   `thinking_budget_tokens` from a profile). Intent-based overrides of
+   sampling parameters when the client picked the model. On auto-routed requests
+   the proxy fills only absent sampling fields from the hand-edited table and
+   sends `reasoning_effort`. Intent-based overrides of
    `temperature`/`top_p`/`max_tokens` are FORBIDDEN on direct calls.
 
    **Documented carve-out — context governance** (`proxy/context_governance.py`): the
@@ -95,19 +97,6 @@ project-specific.
    request, shared state lives on `proxy.app.state.*`. Module-level mutable
    globals are forbidden except cached constants in `constants.py`.
 
-   **Documented carve-out — prompt priming registries** (`prompt_cache.py`
-   `_PROMPTS` / `_LAST_PRIMED`): runtime-mutable module-level registries
-   for the frontend system-prompt priming. Priming is currently DISABLED
-   (2026-08-12, commit 2e408fc: the session KV-cache does the real work and
-   the prime never reduced the first-request prefill), so nothing in the
-   residency monitor loop (hardware.py) or the request path (routes.py)
-   calls it; the module, its registries and its tests are kept so it can
-   be re-enabled. When wired, the priming runs from those two places with
-   no app.state handle in the monitor, so threading app state through
-   would couple the cache to the FastAPI app. Accepted as a project
-   exception (2026-08-11, F6 note in `prompt_cache.py`); the registries
-   are small, per-process, and die with the process.
-
    **Documented carve-out — bridge backend service reference**
    (`opencode_backends.py` `BACKEND`): a module-level `OpenCodeBackend`
    service reference for the opencode bridge's single transport.  Accepted
@@ -125,9 +114,8 @@ project-specific.
    Use conventional commits: `type(scope): subject`.
 
 9. **No `print()`**: use `get_logger(name)` from constants.py. **CLI carve-out:**
-   CLI tools whose stdout IS the deliverable (e.g. `tools/sync_model_profiles.py`
-   emitting the YAML template) may use `print()` for that stdout deliverable;
-   all diagnostics must go through a logger to stderr.
+   CLI tools whose stdout IS the deliverable may use `print()` for that stdout
+   deliverable; all diagnostics must go through a logger to stderr.
 
 10. **No bare `except:`**: catch specific exceptions. `except Exception` is OK
     only at process boundaries (lifespan, queue worker) and at the terminal
@@ -135,7 +123,7 @@ project-specific.
 
 ## Scope conventions
 
-- Bug fixes: `fix(scope): subject` — e.g. `fix(routing): add worker to _HEAVY_MODEL_KEYS for hotswap`
+- Bug fixes: `fix(scope): subject` — e.g. `fix(llm): retry only 409, 429 and 503`
 - Features: `feat(scope): subject` — e.g. `feat(r18): model profile sync toolchain`
 - Housekeeping: `chore: subject` — e.g. `chore: remove committed binaries`
 

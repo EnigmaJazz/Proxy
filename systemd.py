@@ -40,6 +40,8 @@ from constants import (
     SERVICE_PATTERN,
     PROFESSIONAL_RESIDENT_ENABLED,
     GPU_BUSY_VRAM_GB,
+    FRONTDESK_PORT,
+    POLYSTRATA_PORT,
     get_logger,
 )
 
@@ -168,21 +170,24 @@ class SystemdController:
 
     async def get_port(self, domain: str) -> int:
         """
-        Resolve the TCP port for a llama-<domain> service by parsing
-        its systemd unit file for ``--port``.
+        Resolve the TCP port for a model domain.
 
-        Results are cached in-memory after the first lookup.
+        Front Desk is the only domain with its own systemd unit: its port is
+        parsed from that unit file and falls back to ``FRONTDESK_PORT`` when
+        the file is missing or unreadable. Every other domain -- including
+        unknown names -- resolves to the single ``POLYSTRATA_PORT``. Results
+        are cached per domain after the first lookup. This method never
+        manages a service and never calls systemctl.
 
         Parameters
         ----------
         domain : str
-            Service domain name (e.g. ``"chatter"``, ``"professional"``).
+            Model domain name (e.g. ``"frontdesk"``, ``"professional"``).
 
         Returns
         -------
         int
-            The resolved port number.  Falls back to 13109 (professional default)
-            if the file cannot be read or parsed.
+            The resolved port number.
         """
         domain = domain.lower().strip()
 
@@ -190,8 +195,11 @@ class SystemdController:
         if domain in self._port_cache:
             return self._port_cache[domain]
 
-        service_name = f"llama-{domain}"
-        unit_path = os.path.join(self._systemd_dir, f"{service_name}.service")
+        if domain != "frontdesk":
+            self._port_cache[domain] = POLYSTRATA_PORT
+            return POLYSTRATA_PORT
+
+        unit_path = os.path.join(self._systemd_dir, "llama-frontdesk.service")
 
         try:
             async with aiofiles.open(unit_path, "r") as f:
@@ -209,15 +217,8 @@ class SystemdController:
         except (OSError, ValueError):
             logger.exception("Failed to read unit file for domain '%s'", domain)
 
-        # Fallback: if not found, try the professional port as default
-        if domain != "professional":
-            logger.debug("Falling back to professional port for domain '%s'", domain)
-            return await self.get_port("professional")
-
-        # Ultimate fallback
-        port = 13109
-        self._port_cache[domain] = port
-        return port
+        self._port_cache[domain] = FRONTDESK_PORT
+        return FRONTDESK_PORT
 
     # ------------------------------------------------------------------
     # Health probing

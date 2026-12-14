@@ -26,22 +26,17 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent
 # ---------------------------------------------------------------------------
 # Runtime context windows — operator-declared n_ctx per model
 # ---------------------------------------------------------------------------
-# These are the TRUE caps the running llama-server processes enforce (the
-# ``-c`` value in the llama-*.service units), NOT the GGUF native context from
-# model_profiles.yaml (which may be larger, e.g. professional GGUF 262144 vs
-# server 65536). Context governance uses these so the input-budget snip is
-# grounded in the real runtime limit.
+# One PolyStrata server serves every large-model task type. Its window is
+# 65,536 tokens for prompt and output together; context governance snips below
+# that cap so the input leaves room for the answer. Front Desk keeps its own
+# smaller window. These are runtime budgets, not GGUF native context sizes.
 RUNTIME_CONTEXT_WINDOWS: dict[str, int] = {
     "frontdesk": 12_288,
-    "chatter": 32_768,
-    # 118784 since the 2026-10-09 Nail IQ4_XS swap (zzz-nail.conf drop-in,
-    # -c 118784) — the snip budget must sit under the live -c or long
-    # prompts overflow at the server instead of being snipped.
-    "professional": 118_784,
-    "scholar": 32_768,
-    "creative": 32_768,
-    "architect": 32_768,
-    # The Qwen3.8 cutover aligns the coder's -c with the professional.
+    "chatter": 65_536,
+    "professional": 65_536,
+    "scholar": 65_536,
+    "creative": 65_536,
+    "architect": 65_536,
     "coder": 65_536,
 }
 
@@ -134,6 +129,19 @@ FRONTEND_KEYS: dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
+# Single PolyStrata server (S1) — one host, port, URL and upstream model name.
+# Every large-model task type uses this server; Front Desk keeps its own port.
+# ---------------------------------------------------------------------------
+POLYSTRATA_HOST: str = "127.0.0.1"
+POLYSTRATA_PORT: int = 18600
+POLYSTRATA_BASE_URL: str = "http://127.0.0.1:18600/v1"
+POLYSTRATA_MODEL: str = "qwen4-35b-a3b-ud-iq4_xs"
+POLYSTRATA_HEALTH_URL: str = "http://127.0.0.1:18600/health"
+FRONTDESK_PORT: int = 13100
+# PolyStrata refuses more than four stop sequences in a chat payload.
+MAX_STOP_SEQUENCES: int = 4
+
+# ---------------------------------------------------------------------------
 # Llama.cpp model endpoints — FALLBACK ONLY
 #
 #   These hard-coded URLs are a LAST-RESORT fallback for ``llm.py``.
@@ -147,23 +155,23 @@ FRONTEND_KEYS: dict[str, str] = {
 #     3. ``LLAMA_ENDPOINTS`` (this dict, hard-coded fallback)
 #
 #   The endpoints below serve as:
-#     - Documentation of the intended port layout
-#     - A fallback if systemd port resolution fails (port=0)
+#     - Documentation of the one PolyStrata server and the Front Desk server
+#     - A fallback if port resolution fails (port=0)
 #     - An auditable reference without access to a running machine
 #
 #   The "cloud" entry has no systemd unit, so it is always used directly.
 # ---------------------------------------------------------------------------
 
 LLAMA_ENDPOINTS: dict[str, str] = {
-    # Tier 1 — lightweight always-on models
-    "frontdesk":    "http://127.0.0.1:8081/v1/chat/completions",
-    "chatter":      "http://127.0.0.1:8083/v1/chat/completions",
-    # Tier 2 — heavy GPU models
-    "professional": "http://127.0.0.1:8084/v1/chat/completions",
-    "scholar":      "http://127.0.0.1:8086/v1/chat/completions",
-    "creative":     "http://127.0.0.1:8087/v1/chat/completions",
-    "architect":    "http://127.0.0.1:8088/v1/chat/completions",
-    "coder":        "http://127.0.0.1:8089/v1/chat/completions",
+    # Front Desk — its own CPU server. 8081 is SearXNG, not Front Desk.
+    "frontdesk":    "http://127.0.0.1:13100/v1/chat/completions",
+    # Every large-model key uses the same PolyStrata server.
+    "chatter":      POLYSTRATA_BASE_URL + "/chat/completions",
+    "professional": POLYSTRATA_BASE_URL + "/chat/completions",
+    "scholar":      POLYSTRATA_BASE_URL + "/chat/completions",
+    "creative":     POLYSTRATA_BASE_URL + "/chat/completions",
+    "architect":    POLYSTRATA_BASE_URL + "/chat/completions",
+    "coder":        POLYSTRATA_BASE_URL + "/chat/completions",
     # Cloud failover
     "cloud":        "https://openrouter.ai/api/v1/chat/completions",
 }
@@ -684,6 +692,10 @@ OPENAI_FORWARD_FIELDS: tuple[str, ...] = (
     "top_logprobs",
     "n",
     "logprobs",
+    "top_k",
+    "min_p",
+    "repetition_penalty",
+    "reasoning_effort",
 )
 
 # R17 parameter-authority field set.  When the proxy owns the model pick

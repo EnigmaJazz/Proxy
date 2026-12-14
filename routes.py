@@ -40,6 +40,8 @@ from constants import (
     R11_AUTHORITY_FIELDS,
     ALL_MODEL_KEYS,
     BRIDGE_MODEL_KEYS,
+    POLYSTRATA_PORT,
+    FRONTDESK_PORT,
     CODE_KEYWORDS,
     CPU_MODELS,
     FACTUAL_KEYWORDS,
@@ -563,28 +565,35 @@ async def health_check(request: Request) -> JSONResponse:
 
 async def list_models(request: Request) -> JSONResponse:
     """
-    Enumerate available llama.cpp models from Systemd services.
+    Return the fixed OpenAI-compatible model list (S1/S9).
 
-    Returns an OpenAI-compatible model list with an ``"auto"`` entry
-    for proxy-managed routing.
+    The list comes from constants only: proxy-managed ``auto``, every
+    client-visible model key on the one PolyStrata server (Front Desk excepted),
+    and the opencode bridge keys. Installed systemd units are not discovery
+    source, so ``scan_models()`` is never called here and ``app.state.systemd``
+    is not needed.
     """
-    state = request.app.state
-    systemd = state.systemd
-
-    if systemd is None:
-        return JSONResponse(
-            {"object": "list", "data": []},
-        )
-
-    models = await systemd.scan_models()
-    # Prepend the "auto" routing entry
-    models.insert(0, {
+    models: list[dict[str, Any]] = [{
         "id": "auto",
         "object": "model",
         "owned_by": "proxy-orchestrator",
         "port": 0,
-    })
-    # Bridge model keys (opencode serve backend) — pickable like any model.
+    }]
+
+    for key in ALL_MODEL_KEYS:
+        if key == "frontdesk":
+            owner = "frontdesk"
+            port = FRONTDESK_PORT
+        else:
+            owner = "polystrata"
+            port = POLYSTRATA_PORT
+        models.append({
+            "id": key,
+            "object": "model",
+            "owned_by": owner,
+            "port": port,
+        })
+
     for key in sorted(BRIDGE_MODEL_KEYS):
         models.append({
             "id": key,
@@ -592,6 +601,7 @@ async def list_models(request: Request) -> JSONResponse:
             "owned_by": "opencode-bridge",
             "port": 0,
         })
+
     return JSONResponse({"object": "list", "data": models})
 
 

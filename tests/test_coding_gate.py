@@ -91,7 +91,7 @@ async def gate_client() -> Any:
     proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
-    proxy.app.state.model_profiles = None
+    proxy.app.state.sampling_table = None
     proxy.app.state.coding_decisions = {}
     proxy.app.state.session_state = {}
     transport = httpx.ASGITransport(app=proxy.app)

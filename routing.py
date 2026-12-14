@@ -55,6 +55,8 @@ from constants import (
     get_logger,
 )
 
+from profile_loader import SamplingTable
+
 from database import Database
 from systemd import SystemdController
 
@@ -288,6 +290,77 @@ def is_lane_b(headers: dict[str, str]) -> bool:
     """
     ide_header = headers.get(IDE_PASSTHROUGH_HEADER, "")
     return ide_header == IDE_PASSTHROUGH_HEADER
+
+
+# ---------------------------------------------------------------------------
+# Effective thinking mode (one mode per request, C1)
+# ---------------------------------------------------------------------------
+
+def normalize_effort(value: str) -> Optional[str]:
+    """Normalize a client effort string to an effective mode, or None.
+
+    The accepted names are the Qwen4 levels that PolyStrata accepts.
+    """
+    effort = value.lower()
+    if effort in ("none", "off", "minimal", "disabled", "false"):
+        return "off"
+    if effort in ("max", "maximum"):
+        return "xhigh"
+    if effort in ("low", "medium", "high", "xhigh"):
+        return effort
+    return None
+
+
+def resolve_effective_mode(
+    task: str,
+    *,
+    body: dict[str, Any],
+    headers: dict[str, str],
+    has_image: bool = False,
+    table: Optional[SamplingTable] = None,
+) -> str:
+    """Resolve one effective mode for a chat request; first match wins.
+
+    Never raises: an unknown client value falls through to the next rule,
+    and the task table (or ``off``) is the final fallback.
+    """
+    kwargs = body.get("chat_template_kwargs")
+    if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is False:
+        # PolyStrata lets enable_thinking: false win over reasoning_effort,
+        # so the sampling set must agree with the mode PolyStrata uses.
+        return "off"
+
+    effort = body.get("reasoning_effort")
+    if isinstance(effort, str):
+        normalized = normalize_effort(effort)
+        if normalized is not None:
+            return normalized
+
+    reasoning = body.get("reasoning")
+    if isinstance(reasoning, dict):
+        nested = reasoning.get("effort")
+        if isinstance(nested, str):
+            normalized = normalize_effort(nested)
+            if normalized is not None:
+                return normalized
+
+    if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is True:
+        return "high"
+
+    thinking_header = headers.get(
+        "x-proxy-thinking", headers.get("X-Proxy-Thinking", ""),
+    ).lower()
+    if thinking_header in ("true", "1"):
+        return "high"
+    if thinking_header in ("false", "0"):
+        return "off"
+
+    if has_image:
+        return "low"
+
+    if table is not None:
+        return table.mode_for_task(task)
+    return "off"
 
 
 # ---------------------------------------------------------------------------

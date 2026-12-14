@@ -35,9 +35,8 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse, JSONResponse
 
 from constants import (
-    STOP_SEQS,
     OPENAI_FORWARD_FIELDS,
-    R11_AUTHORITY_FIELDS,
+    MAX_STOP_SEQUENCES,
     ALL_MODEL_KEYS,
     BRIDGE_MODEL_KEYS,
     POLYSTRATA_PORT,
@@ -62,6 +61,7 @@ from context_governance import (
 )
 from search_enrichment import enrich_thin_search_results
 from image_downscale import downscale_images
+from profile_loader import SAMPLING_FIELDS
 from llm import (
     stream_llm,
     openrouter_cloud_escalation,
@@ -85,6 +85,8 @@ from routing import (
     extract_project_context,
     is_dream_process,
     reclassify_with_professional,
+    normalize_effort,
+    resolve_effective_mode,
 )
 from text_to_structured import ToolCallTextToStructured, _format_status
 
@@ -92,6 +94,33 @@ if TYPE_CHECKING:
     from proxy import AppState
 
 logger = get_logger("proxy.routes")
+
+
+def _resolve_sampling(
+    body: dict[str, Any],
+    sampling: dict[str, float],
+    client_owns_sampling: bool,
+) -> dict[str, Any]:
+    """Resolve the six sampling fields for an outbound payload.
+
+    A client-named model keeps its own values and the mode table fills only
+    absent fields, on Lane B too. Auto and dream requests take the mode's set
+    over any client value.
+    """
+    resolved: dict[str, Any] = {}
+    for field in SAMPLING_FIELDS:
+        client_value = body.get(field)
+        if client_owns_sampling:
+            if client_value is not None:
+                resolved[field] = client_value
+            elif field in sampling:
+                resolved[field] = sampling[field]
+        elif field in sampling:
+            resolved[field] = sampling[field]
+        elif client_value is not None:
+            resolved[field] = client_value
+    return resolved
+
 
 # ---------------------------------------------------------------------------
 # /v1/system commands (embedded in user prompts)
@@ -1007,6 +1036,35 @@ async def chat_completions(request: Request) -> Response:
     except json.JSONDecodeError:
         return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
 
+    # ---- Stop validation, before classification, enqueue or upstream call --
+    # PolyStrata accepts one string or a list of at most four strings. Keep
+    # the client's value unchanged; never send proxy default stops here.
+    stop_value = body.get("stop")
+    stop_payload: Any = None
+    if stop_value is not None:
+        if isinstance(stop_value, str):
+            stop_payload = stop_value
+        elif isinstance(stop_value, list) and all(
+            isinstance(seq, str) for seq in stop_value
+        ):
+            if len(stop_value) > MAX_STOP_SEQUENCES:
+                return JSONResponse(
+                    {"error": {
+                        "message": "stop accepts at most 4 sequences",
+                        "type": "invalid_request_error",
+                    }},
+                    status_code=400,
+                )
+            stop_payload = stop_value
+        else:
+            return JSONResponse(
+                {"error": {
+                    "message": "stop accepts at most 4 sequences",
+                    "type": "invalid_request_error",
+                }},
+                status_code=400,
+            )
+
     messages: list[dict[str, Any]] = body.get("messages", [])
     if not messages:
         return JSONResponse({"error": "messages array required"}, status_code=400)
@@ -1023,16 +1081,9 @@ async def chat_completions(request: Request) -> Response:
     # returned raw SSE text, the SDK stored it as the assistant message,
     # and zero tool_calls were parsed.  See ``_collect_chat_completion``.
     client_stream = bool(body.get("stream", False))
-    temperature = body.get("temperature", 0.7)
-    top_p = body.get("top_p", 1.0)
-    max_tokens = body.get("max_tokens", 4096)
-    thinking_budget_tokens = body.get("thinking_budget_tokens")
-
-    # R11 fields beyond temperature/top_p/max_tokens — forwarded in direct
-    # mode and overridden by profile values in auto-routed/dream mode.
-    seed = body.get("seed")
-    top_logprobs = body.get("top_logprobs")
-    response_format = body.get("response_format")
+    max_tokens = body.get("max_tokens")
+    if max_tokens is None:
+        max_tokens = 4096
 
     # ---- Discriminate caller type ------------------------------------------
     headers = dict(request.headers)
@@ -1092,10 +1143,6 @@ async def chat_completions(request: Request) -> Response:
                 effective_domain, loop_reason,
             )
             tools = None
-
-    # R17 trigger: proxy owns model pick → proxy owns sampling parameters.
-    # Direct calls (client picked the model) keep R1/R7 client-wins.
-    auto_authority = (requested_model == "auto") or (is_dream and caller_type == "AGENTIC")
 
     # ---- Build full conversation context for frontdesk classification ------
     # Uses newest-first truncation: the latest user message is ALWAYS
@@ -1230,19 +1277,20 @@ async def chat_completions(request: Request) -> Response:
             bypass_frontdesk=True,
             tools_required=False,
         )
-        # Jump straight to payload building, skipping frontdesk + cache
-        # R17: dream/soul path is authoritative — use professional profile values
-        # when available, otherwise fall back to the legacy hardcoded defaults.
-        profiles = state.model_profiles
-        entry = profiles.resolve("ARCHITECT", "professional") if profiles else None
-        if entry is not None:
-            parameters = {**entry.values}
-        else:
-            parameters = {
-                "temperature": 0.2,
-                "max_tokens": 4096,
-                "thinking_budget_tokens": 4096,
-            }
+        # Jump straight to payload building, skipping frontdesk + cache.
+        # One effective mode for the dream path; its sampling set wins over
+        # any client value for the six sampling fields.
+        mode = resolve_effective_mode(
+            "DREAM",
+            body=body,
+            headers=headers,
+            has_image=_request_has_image(processed_messages),
+            table=state.sampling_table,
+        )
+        sampling = state.sampling_table.sampling_for_mode(mode) if state.sampling_table else {}
+        resolved = _resolve_sampling(body, sampling, client_owns_sampling=False)
+        parameters = {**resolved, "max_tokens": max_tokens}
+        supplied = [field for field in resolved if field in sampling]
 
         job_id = str(uuid.uuid4())
         if db:
@@ -1262,31 +1310,29 @@ async def chat_completions(request: Request) -> Response:
                 request,
                 processed_messages,
                 model_key="professional",
-                max_tokens=int(parameters["max_tokens"]),
+                max_tokens=int(max_tokens),
                 has_tools=bool(tools),
             ),
-            "temperature": parameters["temperature"],
-            "max_tokens": parameters["max_tokens"],
+            **resolved,
+            "max_tokens": max_tokens,
             "stream": True,
-            "stop": STOP_SEQS,
+            "reasoning_effort": mode,
         }
-        if "thinking_budget_tokens" in parameters:
-            payload["thinking_budget_tokens"] = parameters["thinking_budget_tokens"]
+        if stop_value is not None:
+            payload["stop"] = stop_payload
         if tools:
             payload["tools"] = tools
 
         proxy_preamble: list[str] = []
-        if entry is not None:
-            # Only report fields actually forwarded to the model — the
-            # dream payload carries a subset of the R11 profile set.
-            replaced_fields = [f for f in entry.values if f in payload]
+        if supplied:
             params_replaced_payload = {
                 "kind": "params_replaced",
                 "ts": int(time.time()),
                 "data": {
                     "model": "professional",
-                    "replaced": replaced_fields,
-                    "values": {field: entry.values[field] for field in replaced_fields},
+                    "mode": mode,
+                    "replaced": supplied,
+                    "values": {field: resolved[field] for field in supplied},
                 },
             }
             proxy_preamble.append(
@@ -1563,7 +1609,7 @@ async def chat_completions(request: Request) -> Response:
     # When the client picks a specific model (not "auto"), use it directly
     # instead of the frontdesk-classified one. Lane B / IDE passthrough is
     # exempt — it always pins "professional" by design.  intent is preserved
-    # so the profile lookup for thinking_budget_tokens still works.
+    # so it still feeds classification.
     #
     # Also clears route.is_cpu_fallback: the override is an explicit client
     # request, not a fallback — the hotswap wrapper at routes.py:871
@@ -1627,35 +1673,26 @@ async def chat_completions(request: Request) -> Response:
         state.active_heavy_model = route.model_key
     state.requests_served += 1
 
-    # ---- Build generation parameters ---------------------------------------
-    # R17: when the proxy picked the model, profile values own the full R11
-    # set; otherwise R1/R7 client-wins stays in force.
-    profiles = state.model_profiles
-    entry = profiles.resolve(route.intent, route.model_key) if profiles else None
-
-    # The professional's reclassification recommends sampling parameters
-    # (temperature / top_p / thinking_budget_tokens) for the answering
-    # call.  When present they win over the profile defaults — the
-    # reclassification saw the actual request context (KV-cached, so the
-    # answering pass reuses its preprocessing).
-    reclass_params: dict[str, Any] = reclass.get("parameters") or {}
-
-    if auto_authority and entry is not None:
-        parameters = {**entry.values, **reclass_params}
-    else:
-        # R1/R7 client-wins: when the client picked the model, the client's
-        # sampling parameters are authoritative. We only fill in a
-        # model-specific default for thinking_budget_tokens when the client
-        # omitted it.
-        parameters = {
-            "temperature": temperature,
-            "top_p": top_p,
-            "max_tokens": max_tokens,
-        }
-        if entry is not None and "thinking_budget_tokens" in entry.values:
-            parameters["thinking_budget_tokens"] = entry.values["thinking_budget_tokens"]
-        if thinking_budget_tokens is not None:
-            parameters["thinking_budget_tokens"] = thinking_budget_tokens
+    # ---- Resolve one effective mode and its sampling set -------------------
+    # A client-named model keeps its own values, on Lane B too (Glass Pipe);
+    # auto takes the mode's set. The reclassifier's suggested sampling values
+    # are ignored.
+    client_owns_sampling = requested_model != "auto"
+    task_key = "LANE_B" if route.is_lane_b else route.intent
+    mode = resolve_effective_mode(
+        task_key,
+        body=body,
+        headers=headers,
+        has_image=_request_has_image(processed_messages),
+        table=state.sampling_table,
+    )
+    sampling = state.sampling_table.sampling_for_mode(mode) if state.sampling_table else {}
+    resolved = _resolve_sampling(body, sampling, client_owns_sampling)
+    parameters = {**resolved, "max_tokens": max_tokens}
+    # A direct call replaces nothing, so it must not announce a replacement.
+    supplied = [] if client_owns_sampling else [
+        field for field in resolved if field in sampling
+    ]
 
     # ---- Register job in database -------------------------------------------
     job_id = str(uuid.uuid4())
@@ -1674,100 +1711,40 @@ async def chat_completions(request: Request) -> Response:
         )
 
     # ---- Build payload for target model ------------------------------------
-    # When tools are present, filter out ReAct-era stop sequences
-    # ("Observation:", "```output") that can cause premature termination
-    # mid-tool-call.  The model's native chat template handles tool calls
-    # natively and doesn't need these Agent-loop artifacts.  Without tools,
-    # all stop sequences are preserved for clean text generation.
-    effective_stops = list(STOP_SEQS)
-    if tools:
-        effective_stops = [
-            s for s in STOP_SEQS
-            if s not in ("Observation:", "```output")
-        ]
-
     payload = {
         "messages": await _govern_messages(
             request,
             processed_messages,
             model_key=route.model_key,
-            max_tokens=int(parameters["max_tokens"]),
+            max_tokens=int(max_tokens),
             has_tools=bool(tools),
         ),
-        "temperature": parameters["temperature"],
-        "top_p": parameters["top_p"],
-        "max_tokens": parameters["max_tokens"],
+        **resolved,
+        "max_tokens": max_tokens,
         "stream": True,
-        "stop": effective_stops,
+        "reasoning_effort": mode,
     }
-    if "thinking_budget_tokens" in parameters:
-        payload["thinking_budget_tokens"] = parameters["thinking_budget_tokens"]
+    if stop_value is not None:
+        payload["stop"] = stop_payload
     if tools:
         payload["tools"] = tools
 
-    # Thinking-mode control — the proxy is the **authoritative** source
-    # for ``enable_thinking`` on every request.  The service-level
-    # ``--chat-template-kwargs '{"enable_thinking": false}'`` is a
-    # fallback for clients that bypass the proxy, but it has been
-    # observed to NOT be respected across multi-turn conversations on
-    # Qwen 3.5 (the chat template honors the override for the first
-    # turn only).  Per-request injection is the only reliable mechanism.
-    #
-    # Decision matrix (the proxy's contract):
-    #
-    #   - X-Proxy-Thinking: true  → enable_thinking: True (force on)
-    #   - X-Proxy-Thinking: false → enable_thinking: False (force off)
-    #   - complex intent (CODE/SCHOLAR/CREATIVE/ARCHITECT)
-    #     AND classifier says tools NOT required → enable_thinking: True
-    #   - simple intent, TOOL intent, or tools_required=True
-    #                                          → enable_thinking: False
-    #
-    # NOTE: tool presence alone does NOT disable thinking anymore.  Every
-    # real client (nanobot, opencode, OpenWebUI) attaches its tool set to
-    # EVERY request, so a tools-presence gate made the thinking-ON path
-    # unreachable in practice.  The intent + tools_required classification
-    # is the driver; the tool-call corruption (text-based ``<tool_call>``
-    # on later turns) is contained by the fixed chat template
-    # (preserve_thinking: false) and the ToolCallTextToStructured state
-    # machine, verified live (thinking ON + tools: 48 reasoning chunks,
-    # 7 clean structured tool calls, 0 text-tool-call leak).  Mid-tool-flow
-    # continuations classify as TOOL, so they stay thinking-off.
-    thinking_header = headers.get("x-proxy-thinking", "").lower()
-    user_agent = headers.get("user-agent", "").lower()
-    if thinking_header == "true":
-        payload["chat_template_kwargs"] = {"enable_thinking": True, "preserve_thinking": True}
-    elif thinking_header == "false":
-        payload["chat_template_kwargs"] = {"enable_thinking": False, "preserve_thinking": False}
-    elif "opencode" in user_agent:
-        # opencode's agent expects content/tool_calls, not reasoning-only:
-        # the local Qwen professional with thinking ON emits reasoning but
-        # NO content, so the opencode agent sees an empty response and
-        # stalls ("local model doesn't work in opencode").  Force thinking
-        # off for opencode clients.
-        payload["chat_template_kwargs"] = {"enable_thinking": False, "preserve_thinking": False}
-    else:
-        intent = (classification or {}).get("intent", "").upper()
-        tools_required = (classification or {}).get("tools_required", False)
-        if (
-            intent in ("CODE", "SCHOLAR", "CREATIVE", "ARCHITECT")
-            and not tools_required
-        ):
-            payload["chat_template_kwargs"] = {"enable_thinking": True, "preserve_thinking": True}
-        else:
-            # CHAT, TOOL, or tools_required=True: no thinking
-            payload["chat_template_kwargs"] = {"enable_thinking": False, "preserve_thinking": False}
-
-    # Forward additional OpenAI fields from the client body (R11 hardening).
+    # Forward the remaining OpenAI fields. The six sampling fields and
+    # reasoning_effort are owned by the resolved mode, never by this loop.
     for field in OPENAI_FORWARD_FIELDS:
+        if field in SAMPLING_FIELDS or field == "reasoning_effort":
+            continue
         if body.get(field) is not None:
             payload[field] = body[field]
 
-    # R17: re-apply profile values for the R11 set so profile wins regardless
-    # of any client-forwarded values.
-    if auto_authority and entry is not None:
-        for field in R11_AUTHORITY_FIELDS:
-            if field in entry.values:
-                payload[field] = entry.values[field]
+    # Glass Pipe on a direct call: the client's thinking budget passes through,
+    # and an unknown effort reaches PolyStrata, which answers with a 400.
+    if client_owns_sampling:
+        if body.get("thinking_budget_tokens") is not None:
+            payload["thinking_budget_tokens"] = body["thinking_budget_tokens"]
+        client_effort = body.get("reasoning_effort")
+        if isinstance(client_effort, str) and client_effort and normalize_effort(client_effort) is None:
+            payload["reasoning_effort"] = client_effort
 
     # ---- Forward headers for Lane B ----------------------------------------
     fwd_headers: dict[str, str] = {}
@@ -1783,17 +1760,17 @@ async def chat_completions(request: Request) -> Response:
     from cooling import CoolingStateMachine
     hardware_path = CoolingStateMachine.hardware_path_for_model(route.model_key)
 
-    # R17: build params_replaced event when authority was applied.
+    # Announce the sampling values the proxy supplied on an auto request.
     proxy_preamble: list[str] = []
-    if auto_authority and entry is not None:
-        replaced_fields = list(entry.values.keys())
+    if supplied:
         params_replaced_payload = {
             "kind": "params_replaced",
             "ts": int(time.time()),
             "data": {
                 "model": route.model_key,
-                "replaced": replaced_fields,
-                "values": {field: entry.values[field] for field in replaced_fields},
+                "mode": mode,
+                "replaced": supplied,
+                "values": {field: resolved[field] for field in supplied},
             },
         }
         proxy_preamble.append(

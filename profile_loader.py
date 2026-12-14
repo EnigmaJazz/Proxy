@@ -1,9 +1,8 @@
-"""
-profile_loader.py - Runtime loader for build-time-synced model profiles.
+"""Runtime loader for the hand-edited PolyStrata sampling table.
 
-Reads ``config/model_profiles.yaml`` once at proxy startup and exposes a
-resolver used by R17 parameter authority.  Safe-degrades to ``None`` when
-the file is missing or malformed so a bad config commit cannot brick the proxy.
+Reads ``config/model_profiles.yaml`` once at proxy startup and exposes one
+mode lookup per task type. Safe-degrades to ``None`` when the file is missing
+or invalid so a bad config commit cannot brick the proxy.
 """
 from __future__ import annotations
 
@@ -17,118 +16,124 @@ from constants import get_logger
 
 logger = get_logger("proxy.profile_loader")
 
-# Proxy intent vocabulary mapped to the two YAML buckets.
-_CODE_INTENTS: frozenset[str] = frozenset({"CODE", "ARCHITECT", "TOOL", "PROFESSIONAL"})
-_CHAT_INTENTS: frozenset[str] = frozenset({"CHAT", "CREATIVE", "SCHOLAR"})
-# Vision requests: dedicated sampling bucket (professional/image row).
-_IMAGE_INTENTS: frozenset[str] = frozenset({"IMAGE"})
-
-# Keys that are metadata on a YAML row, not forwarded sampling parameters.
-_METADATA_KEYS: frozenset[str] = frozenset({"model", "intent", "context_window"})
+# The exact key set of a mode row. No other sampling key is accepted.
+SAMPLING_FIELDS: tuple[str, ...] = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "presence_penalty",
+    "repetition_penalty",
+)
 
 
 @dataclass(frozen=True)
-class ProfileEntry:
-    """A resolved profile row ready to be applied to a forwarded payload."""
+class SamplingTable:
+    """The one hand-edited table: mode rows and the task → mode mapping."""
 
-    model: str
-    intent: str
-    values: dict[str, Any]
-    source: str
+    modes: dict[str, dict[str, float]]
+    task_modes: dict[str, str]
 
+    def sampling_for_mode(self, mode: str) -> dict[str, float]:
+        """Return the six-field row for *mode*, case-insensitively.
 
-def bucket(intent: str) -> str:
-    """Map a proxy intent to the YAML ``code``, ``chat`` or ``image`` bucket."""
-    normalized = intent.upper()
-    if normalized in _CODE_INTENTS:
-        return "code"
-    if normalized in _IMAGE_INTENTS:
-        return "image"
-    if normalized in _CHAT_INTENTS:
-        return "chat"
-    return "chat"
-
-
-class ModelProfileTable:
-    """In-memory profile table with intent-aware fallback resolution."""
-
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
-        self.rows: list[dict[str, Any]] = list(rows)
-
-    def resolve(self, intent: str, model_key: str) -> Optional[ProfileEntry]:
+        ``off``, ``none`` and empty use the off row. ``low`` uses the low row.
+        ``medium``, ``high`` and ``xhigh`` use the high row.
+        An unknown value uses the off row and logs one warning.
         """
-        Resolve the best profile row for an intent + model_key.
+        name = (mode or "").lower()
+        if name in ("off", "none", ""):
+            key = "off"
+        elif name == "low":
+            key = "low"
+        elif name in ("medium", "high", "xhigh"):
+            key = "high"
+        else:
+            logger.warning("Unknown sampling mode '%s' — using off row", mode)
+            key = "off"
+        return self.modes.get(key, self.modes.get("off", {}))
 
-        Lookup order:
-          1. exact row where row.model == model_key AND row.intent == bucket(intent)
-          2. exact row where row.model == model_key AND row.intent == "*"
-          3. fallback row where row.model == "*" AND row.intent == bucket(intent)
-          4. None
-        """
-        intent_bucket = bucket(intent)
-
-        for row in self.rows:
-            if row.get("model") == model_key and row.get("intent") == intent_bucket:
-                return self._make_entry(row, model_key, intent_bucket, "exact")
-
-        for row in self.rows:
-            if row.get("model") == model_key and row.get("intent") == "*":
-                return self._make_entry(row, model_key, intent_bucket, "model_wildcard")
-
-        for row in self.rows:
-            if row.get("model") == "*" and row.get("intent") == intent_bucket:
-                logger.info(
-                    "Unknown model '%s' for intent '%s' — using %s fallback",
-                    model_key, intent, intent_bucket,
-                )
-                return self._make_entry(row, model_key, intent_bucket, "intent_fallback")
-
-        return None
-
-    @staticmethod
-    def _make_entry(
-        row: dict[str, Any],
-        model_key: str,
-        intent_bucket: str,
-        source: str,
-    ) -> ProfileEntry:
-        values = {
-            key: value
-            for key, value in row.items()
-            if key not in _METADATA_KEYS and value is not None
-        }
-        return ProfileEntry(
-            model=model_key,
-            intent=intent_bucket,
-            values=values,
-            source=source,
-        )
+    def mode_for_task(self, task: str) -> str:
+        """Return the mode for *task*, case-insensitively, defaulting to off."""
+        name = (task or "").upper()
+        mode = self.task_modes.get(name)
+        if mode is None:
+            logger.debug("Unknown task '%s' — using off mode", task)
+            return "off"
+        return mode
 
 
-def load_model_profiles(yaml_path: Path) -> Optional[ModelProfileTable]:
-    """
-    Load ``config/model_profiles.yaml`` at startup.
+def _mode_name(value: Any) -> str:
+    """PyYAML 1.1 reads a bare ``off``/``on`` as a boolean; restore the name."""
+    if value is False:
+        return "off"
+    if value is True:
+        return "on"
+    return str(value)
 
-    Returns ``None`` on missing or malformed YAML so the proxy can fall back to
-    the legacy intent-default table.  Errors are logged.
+
+def load_model_profiles(yaml_path: Path) -> Optional[SamplingTable]:
+    """Load ``config/model_profiles.yaml`` at startup.
+
+    Returns ``None`` on a missing or unreadable file, malformed or non-mapping
+    YAML, a missing ``modes``/``task_modes`` mapping, a mode row whose keys are
+    not exactly ``SAMPLING_FIELDS`` (int/float values only), a missing ``off``,
+    ``low`` or ``high`` row, or a task that names a missing mode. Each rejection logs one warning naming the reason;
+    the loader never raises.
     """
     try:
         with yaml_path.open("r", encoding="utf-8") as handle:
             data = yaml.safe_load(handle)
     except FileNotFoundError:
-        logger.warning("Model profiles not found at %s — falling back to legacy defaults", yaml_path)
+        logger.warning("Sampling table not found at %s — falling back", yaml_path)
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Sampling table unreadable at %s: %s — falling back", yaml_path, exc)
         return None
     except yaml.YAMLError as exc:
-        logger.warning("Malformed model profiles YAML at %s: %s — falling back", yaml_path, exc)
+        logger.warning("Malformed sampling table YAML at %s: %s — falling back", yaml_path, exc)
         return None
 
     if not isinstance(data, dict):
-        logger.warning("Model profiles YAML has no top-level mapping — falling back")
+        logger.warning("Sampling table YAML has no top-level mapping — falling back")
         return None
 
-    rows = data.get("profiles")
-    if not isinstance(rows, list):
-        logger.warning("Model profiles YAML missing 'profiles' list — falling back")
+    raw_modes = data.get("modes")
+    if not isinstance(raw_modes, dict):
+        logger.warning("Sampling table missing 'modes' mapping — falling back")
         return None
 
-    return ModelProfileTable(rows)
+    raw_tasks = data.get("task_modes")
+    if not isinstance(raw_tasks, dict):
+        logger.warning("Sampling table missing 'task_modes' mapping — falling back")
+        return None
+
+    modes: dict[str, dict[str, float]] = {}
+    for raw_name, row in raw_modes.items():
+        name = _mode_name(raw_name)
+        if not isinstance(row, dict) or set(row) != set(SAMPLING_FIELDS):
+            logger.warning("Sampling mode '%s' has invalid fields — falling back", name)
+            return None
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            for value in row.values()
+        ):
+            logger.warning("Sampling mode '%s' has a non-numeric value — falling back", name)
+            return None
+        modes[name] = {str(key): value for key, value in row.items()}
+
+    task_modes: dict[str, str] = {}
+    for raw_task, raw_mode in raw_tasks.items():
+        task = _mode_name(raw_task).upper()
+        mode = _mode_name(raw_mode)
+        if mode not in modes:
+            logger.warning("Task '%s' names missing mode '%s' — falling back", task, mode)
+            return None
+        task_modes[task] = mode
+
+    missing = [name for name in ("off", "low", "high") if name not in modes]
+    if missing:
+        logger.warning("Sampling table has no row for %s — falling back", missing)
+        return None
+
+    return SamplingTable(modes=modes, task_modes=task_modes)

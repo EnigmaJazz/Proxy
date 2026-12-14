@@ -296,7 +296,7 @@ async def image_client(monkeypatch: pytest.MonkeyPatch) -> Any:
     proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
-    proxy.app.state.model_profiles = None
+    proxy.app.state.sampling_table = None
 
     transport = httpx.ASGITransport(app=proxy.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

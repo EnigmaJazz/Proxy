@@ -93,7 +93,7 @@ from opencode_bridge import (
     opencode_escalation,
 )
 from constants import CLOUD_ESCALATION_BACKEND
-from profile_loader import load_model_profiles, ModelProfileTable
+from profile_loader import load_model_profiles, SamplingTable
 
 # Route handlers (imported from routes.py)
 from routes import (
@@ -131,8 +131,8 @@ class AppState:
         Domain name of the currently active heavy GPU model.
     requests_served : int
         Total number of requests processed since startup.
-    model_profiles : ModelProfileTable or None
-        Build-time-synced HF model profile table (R18).
+    sampling_table : SamplingTable or None
+        Hand-edited sampling table for the one PolyStrata server.
     pause_task : asyncio.Task or None
         Active queue-pause timer task.
     transition_pause : asyncio.Event
@@ -150,7 +150,7 @@ class AppState:
         self.active_priority: int = 3  # IDLE
         self.active_heavy_model: Optional[str] = None
         self.requests_served: int = 0
-        self.model_profiles: Optional[ModelProfileTable] = None
+        self.sampling_table: Optional[SamplingTable] = None
         self.pause_task: Optional[asyncio.Task] = None
         self.transition_pause: asyncio.Event = asyncio.Event()
         self.thermal_halt: asyncio.Event = asyncio.Event()
@@ -213,7 +213,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     2. Initialise SystemdController
     3. Initialise CoolingStateMachine, write BASELINE
     4. Initialise HardwareGovernor
-    5. Load model profiles
+    5. Load the hand-edited sampling table
     6. Spawn background tasks (thermal monitor, queue worker, ZRAM keepalive)
     7. Restore pending jobs from database
 
@@ -243,8 +243,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     hw = HardwareGovernor()
     state.hardware = hw
 
-    # ---- 5. Model profiles (R18) -------------------------------------------
-    state.model_profiles = load_model_profiles(
+    # ---- 5. Sampling table --------------------------------------------------
+    state.sampling_table = load_model_profiles(
         PROJECT_ROOT / "config" / "model_profiles.yaml"
     )
 

@@ -14,7 +14,7 @@ import pytest_asyncio
 
 import proxy
 import routes
-from profile_loader import ModelProfileTable
+from profile_loader import SamplingTable
 from routing import RouteDecision, resolve_route_for_lane_a
 
 
@@ -75,42 +75,37 @@ def _classification(
     }
 
 
-def _make_profile_table() -> ModelProfileTable:
-    """Deterministic profile table covering all scenarios."""
-    return ModelProfileTable([
-        {
-            "model": "professional",
-            "intent": "chat",
-            "temperature": 0.7,
-            "top_p": 1.0,
-            "max_tokens": 235929,
-            "thinking_budget_tokens": 0,
+_OFF_SAMPLING: dict[str, float] = {
+    "temperature": 0.7, "top_p": 1.0, "top_k": 20, "min_p": 0.0,
+    "presence_penalty": 1.5, "repetition_penalty": 1.0,
+}
+_THINKING_SAMPLING: dict[str, float] = {
+    "temperature": 0.2, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+    "presence_penalty": 0.0, "repetition_penalty": 1.0,
+}
+
+
+def _make_profile_table() -> SamplingTable:
+    """Build the six-field rows these tests need.
+
+    Assertions changed: the old (intent, model) profile lookup is gone. One
+    hand-edited table maps a task to a mode, and the mode owns the six
+    sampling fields; max_tokens now comes from the client and
+    the proxy never adds thinking_budget_tokens.
+    """
+    return SamplingTable(
+        modes={
+            "off": dict(_OFF_SAMPLING),
+            "low": dict(_THINKING_SAMPLING),
+            "high": dict(_THINKING_SAMPLING),
         },
-        {
-            "model": "professional",
-            "intent": "code",
-            "temperature": 0.2,
-            "top_p": 0.95,
-            "max_tokens": 235929,
-            "thinking_budget_tokens": 4096,
+        task_modes={
+            "CHAT": "off", "TOOL": "low", "CODE": "high", "IMAGE": "low",
+            "PROFESSIONAL": "low", "SCHOLAR": "high", "CREATIVE": "off",
+            "ARCHITECT": "high", "DREAM": "low", "RECLASSIFIER": "off",
+            "CODING_GATE": "off", "LANE_B": "high",
         },
-        {
-            "model": "chatter",
-            "intent": "chat",
-            "temperature": 0.7,
-            "top_p": 1.0,
-            "max_tokens": 235929,
-            "thinking_budget_tokens": 0,
-        },
-        {
-            "model": "coder",
-            "intent": "code",
-            "temperature": 0.2,
-            "top_p": 0.95,
-            "max_tokens": 235929,
-            "thinking_budget_tokens": 4096,
-        },
-    ])
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -212,28 +207,25 @@ class TestRouting:
 # Phase 2: Profiles
 # ---------------------------------------------------------------------------
 class TestProfiles:
-    """REQ-4: exact professional/chat and professional/code rows."""
+    """REQ-4: the off row and the thinking row.
+
+    The assertions changed from profile-row resolution to mode lookup: one
+    hand-edited table owns all six sampling fields, with no model key in the
+    sampling decision. The 0.7/1.0 and 0.2/0.95 values are kept so the
+    payload behaviour stays pinned.
+    """
 
     def test_professional_chat_values(self) -> None:
-        table = _make_profile_table()
-        entry = table.resolve("CHAT", "professional")
-        assert entry is not None
-        assert entry.source == "exact"
-        assert entry.values["temperature"] == 0.7
-        assert entry.values["top_p"] == 1.0
-        assert entry.values["max_tokens"] == 235929
-        assert entry.values["thinking_budget_tokens"] == 0
+        values = _make_profile_table().sampling_for_mode("off")
+        assert values["temperature"] == 0.7
+        assert values["top_p"] == 1.0
 
     def test_professional_code_values(self) -> None:
         table = _make_profile_table()
-        for intent in ("CODE", "TOOL"):
-            entry = table.resolve(intent, "professional")
-            assert entry is not None
-            assert entry.source == "exact"
-            assert entry.values["temperature"] == 0.2
-            assert entry.values["top_p"] == 0.95
-            assert entry.values["max_tokens"] == 235929
-            assert entry.values["thinking_budget_tokens"] == 4096
+        for mode in ("low", "high"):
+            values = table.sampling_for_mode(mode)
+            assert values["temperature"] == 0.2
+            assert values["top_p"] == 0.95
 
 
 # ---------------------------------------------------------------------------
@@ -295,7 +287,7 @@ async def pd_client(monkeypatch: pytest.MonkeyPatch) -> Any:
     proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
-    proxy.app.state.model_profiles = _make_profile_table()
+    proxy.app.state.sampling_table = _make_profile_table()
 
     transport = httpx.ASGITransport(app=proxy.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -331,8 +323,8 @@ class TestIntegration:
         assert capture.endpoint == "professional"
         assert capture.payload["temperature"] == 0.7
         assert capture.payload["top_p"] == 1.0
-        assert capture.payload["max_tokens"] == 235929
-        assert capture.payload["thinking_budget_tokens"] == 0
+        assert capture.payload["max_tokens"] == 1234
+        assert "thinking_budget_tokens" not in capture.payload
 
     @pytest.mark.asyncio
     async def test_auto_tool_applies_professional_code_profile(self, pd_client) -> None:
@@ -361,8 +353,8 @@ class TestIntegration:
         assert capture.endpoint == "professional"
         assert capture.payload["temperature"] == 0.2
         assert capture.payload["top_p"] == 0.95
-        assert capture.payload["max_tokens"] == 235929
-        assert capture.payload["thinking_budget_tokens"] == 4096
+        assert capture.payload["max_tokens"] == 1234
+        assert "thinking_budget_tokens" not in capture.payload
 
     @pytest.mark.asyncio
     async def test_auto_code_applies_professional_code_profile(self, pd_client) -> None:
@@ -390,8 +382,8 @@ class TestIntegration:
         assert capture.endpoint == "professional"
         assert capture.payload["temperature"] == 0.2
         assert capture.payload["top_p"] == 0.95
-        assert capture.payload["max_tokens"] == 235929
-        assert capture.payload["thinking_budget_tokens"] == 4096
+        assert capture.payload["max_tokens"] == 1234
+        assert "thinking_budget_tokens" not in capture.payload
 
     @pytest.mark.asyncio
     async def test_explicit_professional_client_wins(self, pd_client) -> None:

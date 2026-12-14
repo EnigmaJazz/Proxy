@@ -698,20 +698,6 @@ OPENAI_FORWARD_FIELDS: tuple[str, ...] = (
     "reasoning_effort",
 )
 
-# R17 parameter-authority field set.  When the proxy owns the model pick
-# (auto-routed or dream/soul fast-path), these fields are sourced from the
-# model profile instead of the client request.
-R11_AUTHORITY_FIELDS: tuple[str, ...] = (
-    "temperature",
-    "top_p",
-    "max_tokens",
-    "thinking_budget_tokens",
-    "seed",
-    "top_logprobs",
-    "response_format",
-    "n",
-)
-
 # Retry / timeout settings for LLM HTTP calls
 MAX_RETRIES: int = 3
 # Retry delay bumped from 2.0 to 5.0 seconds to give heavy GPU models

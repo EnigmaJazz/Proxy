@@ -34,7 +34,7 @@ import pytest_asyncio
 import httpx
 
 import proxy
-from profile_loader import ModelProfileTable
+from profile_loader import SamplingTable
 from routing import RouteDecision
 
 
@@ -42,17 +42,32 @@ from routing import RouteDecision
 # Test helpers
 # ---------------------------------------------------------------------------
 
-def _make_profile_table() -> ModelProfileTable:
-    return ModelProfileTable([
-        {
-            "model": "professional",
-            "intent": "chat",
-            "temperature": 0.7,
-            "top_p": 1.0,
-            "max_tokens": 235929,
-            "thinking_budget_tokens": 0,
+_OFF_SAMPLING: dict[str, float] = {
+    "temperature": 0.7, "top_p": 1.0, "top_k": 20, "min_p": 0.0,
+    "presence_penalty": 1.5, "repetition_penalty": 1.0,
+}
+
+
+def _make_profile_table() -> SamplingTable:
+    """Build the six-field row this suite needs.
+
+    Assertions changed: the proxy no longer injects chat_template_kwargs.
+    Effective mode comes from the client's reasoning controls, a picture,
+    or the task table, and is asserted as ``reasoning_effort`` instead.
+    """
+    return SamplingTable(
+        modes={
+            "off": dict(_OFF_SAMPLING),
+            "low": dict(_OFF_SAMPLING),
+            "high": dict(_OFF_SAMPLING),
         },
-    ])
+        task_modes={
+            "CHAT": "off", "TOOL": "off", "CODE": "high", "IMAGE": "low",
+            "PROFESSIONAL": "off", "SCHOLAR": "high", "CREATIVE": "off",
+            "ARCHITECT": "high", "DREAM": "low", "RECLASSIFIER": "off",
+            "CODING_GATE": "off", "LANE_B": "high",
+        },
+    )
 
 
 def _classification(
@@ -181,7 +196,7 @@ async def r1_client(monkeypatch: pytest.MonkeyPatch) -> Any:
     proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
-    proxy.app.state.model_profiles = _make_profile_table()
+    proxy.app.state.sampling_table = _make_profile_table()
 
     transport = httpx.ASGITransport(app=proxy.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -430,41 +445,22 @@ class TestProxyMessagesAsContent:
 # ---------------------------------------------------------------------------
 
 class TestToolCallThinkingDefault:
-    """Architecture: the proxy is the **authoritative** source for
-    ``enable_thinking`` on every request.  The service's
-    ``--chat-template-kwargs '{"enable_thinking": false}'`` is a
-    fallback for clients that bypass the proxy, but it has been
-    observed to NOT be respected across multi-turn conversations on
-    Qwen 3.5 (the chat template honors the override for the first
-    turn only).  Per-request injection is the only reliable mechanism.
+    """One effective mode replaces proxy-made thinking controls.
 
-    Decision matrix (the proxy is explicit on every request):
-      - X-Proxy-Thinking: true           → enable_thinking: True
-      - X-Proxy-Thinking: false          → enable_thinking: False
-      - no header, tools in request      → enable_thinking: False
-      - no header, no tools, complex intent
-        (CODE/SCHOLAR/CREATIVE/ARCHITECT)
-        AND not tools_required            → enable_thinking: True
-      - no header, no tools, simple intent → enable_thinking: False
-      - no header, no tools, complex intent
-        AND tools_required                → enable_thinking: False
-
-    The header overrides the default in either direction.  Per-request
-    injection is the only reliable mechanism — see the live-bug
-    context in the test file's module docstring.
+    Assertions changed: the payload no longer carries
+    ``chat_template_kwargs`` or ``thinking_budget_tokens``. PolyStrata owns
+    thinking from ``reasoning_effort``; the proxy selects one mode from the
+    client control, a picture, or the task table, and sends it as
+    ``reasoning_effort``. Tool presence and ``tools_required`` no longer
+    change that mode.
     """
 
     @pytest.mark.asyncio
     async def test_tools_request_explicitly_disables_thinking(
         self, r1_client,
     ) -> None:
-        """Tools present, no header: the proxy MUST inject
-        ``chat_template_kwargs: {enable_thinking: False}``.  This is
-        defense in depth — the service's ``--chat-template-kwargs`` is
-        not honored across multi-turn on Qwen 3.5 (only for the first
-        turn), so the proxy sets ``enable_thinking`` on every request
-        to prevent the model from re-enabling thinking mid-conversation
-        and emitting 60-100 reasoning chunks before tool calls.
+        """Tools present, no header: no thinking control in the payload;
+        the CHAT task table gives mode ``off``.
         """
         capture = _StreamCapture()
         with patch("routes.stream_llm", new=capture), \
@@ -492,24 +488,16 @@ class TestToolCallThinkingDefault:
 
         assert response.status_code == 200, response.text
         assert capture.payload is not None
-        assert capture.payload.get("chat_template_kwargs") == {
-            "enable_thinking": False,
-            "preserve_thinking": False,
-        }, (
-            f"tools-request must inject enable_thinking: False + "
-            f"preserve_thinking: False; got {capture.payload!r}"
-        )
+        assert "chat_template_kwargs" not in capture.payload
+        assert "thinking_budget_tokens" not in capture.payload
+        assert capture.payload["reasoning_effort"] == "off"
 
     @pytest.mark.asyncio
     async def test_complex_intent_with_tools_attached_enables_thinking(
         self, r1_client,
     ) -> None:
-        """CODE intent WITH tools attached (the real nanobot/opencode
-        shape — every request carries a tool set): the proxy MUST enable
-        thinking.  Tool presence alone must not disable it; the intent +
-        tools_required classification is the driver.  The tool-call
-        corruption is contained by the fixed chat template and the
-        ToolCallTextToStructured state machine.
+        """CODE intent WITH tools attached still resolves mode ``high``;
+        tool presence no longer changes the mode.
         """
         capture = _StreamCapture()
         with patch("routes.stream_llm", new=capture), \
@@ -539,20 +527,15 @@ class TestToolCallThinkingDefault:
 
         assert response.status_code == 200, response.text
         assert capture.payload is not None
-        assert capture.payload.get("chat_template_kwargs") == {
-            "enable_thinking": True,
-            "preserve_thinking": True,
-        }, (
-            f"CODE intent + tools must enable thinking; got {capture.payload!r}"
-        )
+        assert "chat_template_kwargs" not in capture.payload
+        assert capture.payload["reasoning_effort"] == "high"
 
     @pytest.mark.asyncio
     async def test_tools_request_with_opt_in_header_enables_thinking(
         self, r1_client,
     ) -> None:
-        """Tools present + ``X-Proxy-Thinking: true``: the proxy MUST
-        inject ``chat_template_kwargs: {enable_thinking: True}`` to
-        override the service default.
+        """``X-Proxy-Thinking: true`` selects mode ``high``; no thinking
+        control is injected into the payload.
         """
         capture = _StreamCapture()
         with patch("routes.stream_llm", new=capture), \
@@ -583,13 +566,8 @@ class TestToolCallThinkingDefault:
 
         assert response.status_code == 200, response.text
         assert capture.payload is not None
-        assert capture.payload.get("chat_template_kwargs") == {
-            "enable_thinking": True,
-            "preserve_thinking": True,
-        }, (
-            f"opt-in header must force thinking on even for tool requests; "
-            f"got {capture.payload!r}"
-        )
+        assert "chat_template_kwargs" not in capture.payload
+        assert capture.payload["reasoning_effort"] == "high"
 
     @pytest.mark.asyncio
     async def test_tools_request_with_opt_out_header_disables_thinking(
@@ -628,19 +606,15 @@ class TestToolCallThinkingDefault:
 
         assert response.status_code == 200, response.text
         assert capture.payload is not None
-        assert capture.payload.get("chat_template_kwargs") == {
-            "enable_thinking": False,
-            "preserve_thinking": False,
-        }
+        assert "chat_template_kwargs" not in capture.payload
+        assert capture.payload["reasoning_effort"] == "off"
 
     @pytest.mark.asyncio
     async def test_non_tools_request_enables_thinking_by_default(
         self, r1_client,
     ) -> None:
-        """No tools, no header, classifier says complex intent + no tools
-        needed: the proxy opts into thinking because reasoning helps for
-        non-tool tasks (multi-step chat, planning, code, etc.).  This
-        is the proxy's intelligence layer.
+        """No tools, no header, CODE intent: the task table selects mode
+        ``high``; no thinking control is injected.
         """
         capture = _StreamCapture()
         with patch("routes.stream_llm", new=capture), \
@@ -662,23 +636,15 @@ class TestToolCallThinkingDefault:
 
         assert response.status_code == 200, response.text
         assert capture.payload is not None
-        assert capture.payload.get("chat_template_kwargs") == {
-            "enable_thinking": True,
-            "preserve_thinking": True,
-        }, (
-            f"non-tool request with complex intent must opt into thinking; "
-            f"got {capture.payload!r}"
-        )
+        assert "chat_template_kwargs" not in capture.payload
+        assert capture.payload["reasoning_effort"] == "high"
 
     @pytest.mark.asyncio
     async def test_non_tools_request_with_tools_required_keeps_thinking_off(
         self, r1_client,
     ) -> None:
-        """No tools in request, but classifier says tools ARE required
-        (e.g. the user asked for code, scholar, or architect work and
-        is likely to add tools in a follow-up).  The proxy keeps
-        thinking OFF to avoid the tool-call/parser conflicts that
-        originally surfaced this whole issue.
+        """``tools_required`` no longer changes the mode: CODE still
+        resolves to ``high``. Assertion changed with the mode table.
         """
         capture = _StreamCapture()
         with patch("routes.stream_llm", new=capture), \
@@ -700,13 +666,8 @@ class TestToolCallThinkingDefault:
 
         assert response.status_code == 200, response.text
         assert capture.payload is not None
-        assert capture.payload.get("chat_template_kwargs") == {
-            "enable_thinking": False,
-            "preserve_thinking": False,
-        }, (
-            f"classifier set tools_required=True — proxy must inject "
-            f"enable_thinking: False; got {capture.payload!r}"
-        )
+        assert "chat_template_kwargs" not in capture.payload
+        assert capture.payload["reasoning_effort"] == "high"
 
     @pytest.mark.asyncio
     async def test_non_tools_chat_request_keeps_thinking_off(
@@ -733,10 +694,8 @@ class TestToolCallThinkingDefault:
 
         assert response.status_code == 200, response.text
         assert capture.payload is not None
-        assert capture.payload.get("chat_template_kwargs") == {
-            "enable_thinking": False,
-            "preserve_thinking": False,
-        }
+        assert "chat_template_kwargs" not in capture.payload
+        assert capture.payload["reasoning_effort"] == "off"
 
     @pytest.mark.asyncio
     async def test_non_tools_request_with_opt_out_header_disables_thinking(
@@ -766,10 +725,8 @@ class TestToolCallThinkingDefault:
 
         assert response.status_code == 200, response.text
         assert capture.payload is not None
-        assert capture.payload.get("chat_template_kwargs") == {
-            "enable_thinking": False,
-            "preserve_thinking": False,
-        }
+        assert "chat_template_kwargs" not in capture.payload
+        assert capture.payload["reasoning_effort"] == "off"
 
     @pytest.mark.asyncio
     async def test_thinking_default_persists_across_multi_turn(
@@ -802,10 +759,8 @@ class TestToolCallThinkingDefault:
             await response.aread()
         assert response.status_code == 200
         assert capture_1.payload is not None
-        assert capture_1.payload.get("chat_template_kwargs") == {
-            "enable_thinking": True,
-            "preserve_thinking": True,
-        }
+        assert "chat_template_kwargs" not in capture_1.payload
+        assert capture_1.payload["reasoning_effort"] == "high"
 
         # Turn 2: tool request in same conversation
         capture_2 = _StreamCapture()
@@ -842,10 +797,5 @@ class TestToolCallThinkingDefault:
         # Turn 2 with tools: proxy MUST inject enable_thinking: False
         # explicitly (defense in depth — the service's default isn't
         # honored across multi-turn on Qwen 3.5).
-        assert capture_2.payload.get("chat_template_kwargs") == {
-            "enable_thinking": False,
-            "preserve_thinking": False,
-        }, (
-            f"tool request on turn 2 must inject enable_thinking: False; "
-            f"got {capture_2.payload!r}"
-        )
+        assert "chat_template_kwargs" not in capture_2.payload
+        assert capture_2.payload["reasoning_effort"] == "off"

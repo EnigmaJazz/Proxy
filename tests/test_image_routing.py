@@ -1,13 +1,11 @@
-"""Image-request routing: IMAGE intent → professional with the image profile.
+"""Image-request routing: IMAGE intent → professional with the low mode.
 
 Image requests must never reach the opencode bridge (its model has no
 vision) or be misrouted to CODE by the text-only frontdesk classifier.
-The proxy forces the IMAGE intent, routes to professional, and applies
-the image sampling bucket (low temperature, no long CoT).
+The proxy forces the IMAGE intent, routes to professional, and selects the
+``low`` mode from the hand-edited sampling table.
 """
 from __future__ import annotations
-
-from pathlib import Path
 
 import pytest
 
@@ -24,39 +22,24 @@ class TestImageRouteMap:
         assert "IMAGE" in constants.ROUTE_MAP
 
 
-class TestImageProfileBucket:
-    def test_bucket_image(self) -> None:
-        assert profile_loader.bucket("IMAGE") == "image"
-        assert profile_loader.bucket("image") == "image"
+class TestImageMode:
+    """The hand-edited table assigns one mode to IMAGE requests."""
 
-    def test_resolve_image_row(self) -> None:
-        """The professional/image row carries vision-analysis sampling."""
-        table = profile_loader.ModelProfileTable([
-            {"model": "professional", "intent": "image",
-             "temperature": 0.2, "top_p": 0.9,
-             "thinking_budget_tokens": 0, "max_tokens": 4096},
-        ])
-        entry = table.resolve("IMAGE", "professional")
-        assert entry is not None
-        assert entry.intent == "image"
-        assert entry.values["temperature"] == 0.2
-        assert entry.values["top_p"] == 0.9
-        assert entry.values["thinking_budget_tokens"] == 0
+    def test_image_task_maps_to_low(self) -> None:
+        """Assertion changed: IMAGE no longer resolves a profile bucket row.
 
-    def test_generated_profiles_contain_image_row(self) -> None:
-        """The synced profile table carries a professional/image row."""
-        import yaml
-        data = yaml.safe_load(
-            Path("config/model_profiles.yaml").read_text(encoding="utf-8"),
+        The hand-edited table maps IMAGE to ``low``; ``low`` shares the
+        thinking set with ``high``. There is no generated profile row and
+        no thinking_budget_tokens any more.
+        """
+        from constants import PROJECT_ROOT
+
+        table = profile_loader.load_model_profiles(
+            PROJECT_ROOT / "config" / "model_profiles.yaml"
         )
-        image_rows = [
-            r for r in data["profiles"]
-            if r.get("intent") == "image" and r.get("model") == "professional"
-        ]
-        assert image_rows, "professional/image row missing from model_profiles.yaml"
-        assert image_rows[0]["temperature"] == 0.2
-        assert image_rows[0]["top_p"] == 0.9
-        assert image_rows[0]["thinking_budget_tokens"] == 0
+        assert table is not None
+        assert table.mode_for_task("IMAGE") == "low"
+        assert table.sampling_for_mode("low")["top_p"] == 0.95
 
 
 class TestRequestHasImage:

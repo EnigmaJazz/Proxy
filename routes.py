@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Optional
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse, JSONResponse
+from starlette.background import BackgroundTask
 
 from constants import (
     OPENAI_FORWARD_FIELDS,
@@ -1369,12 +1370,19 @@ async def chat_completions(request: Request) -> Response:
         if not client_stream:
             # Non-streaming client (e.g. nanobot dream/heartbeat): return
             # a JSON ChatCompletion assembled from the SSE stream.
-            body, status = await _collect_chat_completion(stream_gen)
+            try:
+                body, status = await _collect_chat_completion(stream_gen)
+            finally:
+                # aclose is idempotent, so the generator's own close is safe.
+                await chat_stream.aclose()
             return JSONResponse(body, status_code=status)
         return StreamingResponse(
             stream_gen,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+            # Close the opened upstream stream even if the client disconnects
+            # before the SSE generator starts and its finally can run.
+            background=BackgroundTask(chat_stream.aclose),
         )
 
     # ---- Lane A: classify intent via 2B Front Desk --------------------------
@@ -1833,7 +1841,11 @@ async def chat_completions(request: Request) -> Response:
     if not client_stream:
         # Non-streaming client: return a JSON ChatCompletion assembled
         # from the SSE stream (see ``_collect_chat_completion``).
-        body, status = await _collect_chat_completion(stream_gen)
+        try:
+            body, status = await _collect_chat_completion(stream_gen)
+        finally:
+            # aclose is idempotent, so the generator's own close is safe.
+            await chat_stream.aclose()
         return JSONResponse(body, status_code=status)
     return StreamingResponse(
         stream_gen,
@@ -1842,6 +1854,9 @@ async def chat_completions(request: Request) -> Response:
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
         },
+        # Close the opened upstream stream even if the client disconnects
+        # before the SSE generator starts and its finally can run.
+        background=BackgroundTask(chat_stream.aclose),
     )
 
 

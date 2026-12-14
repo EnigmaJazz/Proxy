@@ -137,11 +137,36 @@ async def test_retry_after_above_max_does_not_retry(
 
 
 @pytest.mark.asyncio
-async def test_retry_after_is_capped_at_30_seconds(
+async def test_retry_after_60_does_not_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A numeric Retry-After above the cap is not waited out. It is surfaced
+    # to the client instead, so the client can decide when to come back.
+    assert 60 > RETRY_AFTER_MAX_S
+    transport = _ScriptedTransport([
+        (503, b"busy", {"Retry-After": "60"}),
+        (200, _SSE_BODY, {}),
+    ])
+    _install_client(monkeypatch, transport)
+    delays = _record_sleep(monkeypatch)
+
+    with pytest.raises(UpstreamHTTPError) as caught:
+        await open_chat_stream(
+            endpoint="professional", payload={"messages": []}, api_url=_UPSTREAM_URL,
+        )
+
+    assert caught.value.status_code == 503
+    assert caught.value.retry_after == 60.0
+    assert transport.calls == 1
+    assert delays == []
+
+
+@pytest.mark.asyncio
+async def test_retry_after_under_cap_sleeps_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     transport = _ScriptedTransport([
-        (503, b"busy", {"Retry-After": "60"}),
+        (429, b"busy", {"Retry-After": "5"}),
         (200, _SSE_BODY, {}),
     ])
     _install_client(monkeypatch, transport)
@@ -153,7 +178,31 @@ async def test_retry_after_is_capped_at_30_seconds(
     await stream.aclose()
 
     assert transport.calls == 2
-    assert delays == [RETRY_AFTER_MAX_S]
+    assert delays == [5.0]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_under_cap_exhausted_does_not_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With no attempt left, a Retry-After under the cap still surfaces the
+    # error and does not wait before raising.
+    monkeypatch.setattr(llm, "MAX_RETRIES", 1)
+    transport = _ScriptedTransport([
+        (503, b"busy", {"Retry-After": "5"}),
+    ])
+    _install_client(monkeypatch, transport)
+    delays = _record_sleep(monkeypatch)
+
+    with pytest.raises(UpstreamHTTPError) as caught:
+        await open_chat_stream(
+            endpoint="professional", payload={"messages": []}, api_url=_UPSTREAM_URL,
+        )
+
+    assert caught.value.status_code == 503
+    assert caught.value.retry_after == 5.0
+    assert transport.calls == 1
+    assert delays == []
 
 
 @pytest.mark.asyncio
@@ -387,3 +436,102 @@ async def test_rate_limited_response_carries_retry_after(
     assert response.status_code == 429
     assert response.headers.get("Retry-After") == "7"
     assert response.json()["error"]["type"] == "rate_limited"
+
+
+@pytest.mark.asyncio
+async def test_streaming_response_background_closes_opened_stream(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A streaming response carries a background task that closes the stream.
+
+    Approach: httpx.ASGITransport buffers the SSE body, so the event
+    generator's own ``finally`` may already have closed the stream. This test
+    captures the constructed ``StreamingResponse`` and awaits its background
+    task directly, with the close spy reset, to isolate that path. The body
+    is never consumed by the test.
+    """
+    from starlette.background import BackgroundTask
+
+    client, _db = upstream_client
+    closed: list[str] = []
+
+    class _SpyStream(FakeChatStream):
+        async def aclose(self) -> None:
+            closed.append("aclose")
+            await super().aclose()
+
+    async def _capture(**kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+        yield {
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": "hello"},
+                "finish_reason": "stop",
+            }],
+        }
+
+    async def _open(**kwargs: Any) -> FakeChatStream:
+        return _SpyStream(_capture(**kwargs))
+
+    monkeypatch.setattr("routes.open_chat_stream", _open)
+
+    made: list[Any] = []
+    real_streaming_response = routes.StreamingResponse
+
+    def _capture_response(*args: Any, **kwargs: Any) -> Any:
+        response = real_streaming_response(*args, **kwargs)
+        made.append(response)
+        return response
+
+    monkeypatch.setattr(routes, "StreamingResponse", _capture_response)
+
+    response = await client.post(
+        "/v1/chat/completions", json=_request(), headers=_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert made, "chat_completions must build a StreamingResponse"
+    background = made[0].background
+    assert isinstance(background, BackgroundTask), (
+        "the streaming response must carry a close background task"
+    )
+
+    closed.clear()
+    await background()
+    assert closed == ["aclose"]
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_mid_stream_error_closes_stream_once(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream that fails mid-iteration is still closed exactly once."""
+    client, _db = upstream_client
+    closes: list[str] = []
+
+    async def _chunks() -> AsyncIterator[dict[str, Any]]:
+        try:
+            yield {
+                "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": "partial"},
+                    "finish_reason": None,
+                }],
+            }
+            raise RuntimeError("upstream died mid-stream")
+        finally:
+            # An async generator runs its finally once; a second aclose() on
+            # the ChatStream double is a no-op, mirroring ChatStream.aclose.
+            closes.append("closed")
+
+    async def _open(**kwargs: Any) -> FakeChatStream:
+        return FakeChatStream(_chunks())
+
+    monkeypatch.setattr("routes.open_chat_stream", _open)
+    response = await client.post(
+        "/v1/chat/completions", json=_request(stream=False), headers=_HEADERS,
+    )
+
+    assert response.status_code == 502
+    assert closes == ["closed"]

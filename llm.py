@@ -295,16 +295,19 @@ async def open_chat_stream(
                 status, attempt, err_text[:200],
             )
 
-            if status in _RETRYABLE_STATUS:
-                if retry_after is not None and retry_after > RETRY_AFTER_MAX_S:
-                    raise UpstreamHTTPError(status, err_text, retry_after)
-                if attempt < MAX_RETRIES:
-                    retry_wait = min(
-                        retry_after if retry_after is not None else RETRY_DELAY,
-                        RETRY_AFTER_MAX_S,
-                    )
-                    continue
-            raise UpstreamHTTPError(status, err_text, retry_after)
+            # Retry only for a retryable status, a Retry-After within the
+            # cap, and an attempt still left. Fall through so the finally
+            # closes this attempt and the sleep below waits before the next
+            # one. A `continue` here would skip that sleep and retry at once.
+            retryable = status in _RETRYABLE_STATUS
+            over_cap = retry_after is not None and retry_after > RETRY_AFTER_MAX_S
+            if retryable and not over_cap and attempt < MAX_RETRIES:
+                retry_wait = min(
+                    retry_after if retry_after is not None else RETRY_DELAY,
+                    RETRY_AFTER_MAX_S,
+                )
+            else:
+                raise UpstreamHTTPError(status, err_text, retry_after)
 
         except (
             httpx.TimeoutException,

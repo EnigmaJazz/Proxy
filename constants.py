@@ -32,12 +32,12 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent
 # smaller window. These are runtime budgets, not GGUF native context sizes.
 RUNTIME_CONTEXT_WINDOWS: dict[str, int] = {
     "frontdesk": 12_288,
-    "chatter": 65_536,
-    "professional": 65_536,
-    "scholar": 65_536,
-    "creative": 65_536,
-    "architect": 65_536,
-    "coder": 65_536,
+    "chatter": 131_072,
+    "professional": 131_072,
+    "scholar": 131_072,
+    "creative": 131_072,
+    "architect": 131_072,
+    "coder": 131_072,
 }
 
 # ---------------------------------------------------------------------------

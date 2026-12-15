@@ -68,7 +68,7 @@ class TestSingleServerConstants:
     def test_context_windows(self) -> None:
         assert constants.RUNTIME_CONTEXT_WINDOWS["frontdesk"] == 12_288
         for key in ("professional", "chatter", "scholar", "creative", "architect", "coder"):
-            assert constants.RUNTIME_CONTEXT_WINDOWS[key] == 65_536
+            assert constants.RUNTIME_CONTEXT_WINDOWS[key] == 131_072
 
 
 class TestGetPort:

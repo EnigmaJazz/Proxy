@@ -605,8 +605,8 @@ class TestRuntimeWindowMatchesLiveUnit:
         from constants import RUNTIME_CONTEXT_WINDOWS
 
         assert RUNTIME_CONTEXT_WINDOWS["frontdesk"] == 12_288
-        assert RUNTIME_CONTEXT_WINDOWS["professional"] == 65_536
+        assert RUNTIME_CONTEXT_WINDOWS["professional"] == 131_072
         for key, window in RUNTIME_CONTEXT_WINDOWS.items():
             if key == "frontdesk":
                 continue
-            assert window == 65_536, f"{key} must use the one PolyStrata window"
+            assert window == 131_072, f"{key} must use the one PolyStrata window"

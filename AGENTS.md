@@ -34,9 +34,10 @@ project-specific.
 
 1. **Glass Pipe Rule (R1)**: do not alter client message content, tool definitions, or
    sampling parameters when the client picked the model. On auto-routed requests
-   the proxy fills only absent sampling fields from the hand-edited table and
-   sends `reasoning_effort`. Intent-based overrides of
-   `temperature`/`top_p`/`max_tokens` are FORBIDDEN on direct calls.
+   the proxy takes the table values for the request's mode and sends
+   `reasoning_effort`. A request that names a model keeps its own sampling values;
+   the proxy fills only absent fields from the hand-edited table. Intent-based
+   overrides of `temperature`/`top_p`/`max_tokens` are FORBIDDEN on direct calls.
 
    **Documented carve-out — context governance** (`proxy/context_governance.py`): the
    proxy MAY truncate/offload oversized `role: "tool"` results and snip the oldest

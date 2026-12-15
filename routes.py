@@ -109,8 +109,8 @@ def _resolve_sampling(
     """Resolve the six sampling fields for an outbound payload.
 
     A client-named model keeps its own values and the mode table fills only
-    absent fields, on Lane B too. Auto and dream requests take the mode's set
-    over any client value.
+    absent fields, on the dream path and Lane B too. Auto requests take the
+    mode's set over any client value.
     """
     resolved: dict[str, Any] = {}
     for field in SAMPLING_FIELDS:
@@ -1392,8 +1392,9 @@ async def chat_completions(request: Request) -> Response:
             tools_required=False,
         )
         # Jump straight to payload building, skipping frontdesk + cache.
-        # One effective mode for the dream path; its sampling set wins over
-        # any client value for the six sampling fields.
+        # One effective mode for the dream path. A client-named model keeps its
+        # own sampling values and the table fills only absent fields; an auto
+        # dream request takes the mode's set, as on Lane A and Lane B.
         mode = resolve_effective_mode(
             "DREAM",
             body=body,
@@ -1402,9 +1403,13 @@ async def chat_completions(request: Request) -> Response:
             table=state.sampling_table,
         )
         sampling = state.sampling_table.sampling_for_mode(mode) if state.sampling_table else {}
-        resolved = _resolve_sampling(body, sampling, client_owns_sampling=False)
+        client_owns_sampling = requested_model != "auto"
+        resolved = _resolve_sampling(body, sampling, client_owns_sampling)
         parameters = {**resolved, "max_tokens": max_tokens}
-        supplied = [field for field in resolved if field in sampling]
+        # A direct call replaces nothing, so it must not announce a replacement.
+        supplied = [] if client_owns_sampling else [
+            field for field in resolved if field in sampling
+        ]
 
         job_id = str(uuid.uuid4())
         if db:

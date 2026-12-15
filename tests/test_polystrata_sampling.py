@@ -21,7 +21,12 @@ import yaml
 
 import proxy
 from constants import PROJECT_ROOT
-from profile_loader import SAMPLING_FIELDS, SamplingTable, load_model_profiles
+from profile_loader import (
+    SAMPLING_FIELDS,
+    SamplingTable,
+    default_sampling_table,
+    load_model_profiles,
+)
 from routing import resolve_effective_mode
 from tests.conftest import as_open, _NoOpCooling, _NoOpDatabase, _NoOpSystemd
 
@@ -74,8 +79,16 @@ def _row_text(**overrides: Any) -> str:
     return "{" + ", ".join(f"{key}: {value}" for key, value in row.items()) + "}"
 
 
+def _assert_fallback(table: Any, caplog: Any, reason: str) -> None:
+    """Assert a complete S3 fallback table and one warning naming the reason."""
+    assert table is not None
+    assert table.modes == MODE_ROWS
+    assert table.task_modes == TASK_MODES
+    assert reason in caplog.text.lower()
+
+
 class TestSamplingTable:
-    """Loader validation and the two lookup helpers."""
+    """Loader validation, strict values, and the two lookup helpers."""
 
     def test_valid_table_loads(self) -> None:
         """The committed hand-edited table loads with every row intact."""
@@ -86,57 +99,69 @@ class TestSamplingTable:
         for task, mode in TASK_MODES.items():
             assert table.mode_for_task(task) == mode
 
-    def test_missing_file_returns_none(self, tmp_path: Path, caplog: Any) -> None:
-        with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(tmp_path / "missing.yaml") is None
-        assert "not found" in caplog.text.lower()
+    def test_default_table_matches_plan_s3(self) -> None:
+        """The built-in fallback is complete and holds the plan S3 values."""
+        table = default_sampling_table()
+        assert table.modes == MODE_ROWS
+        assert table.task_modes == TASK_MODES
 
-    def test_unreadable_file_returns_none(self, tmp_path: Path, caplog: Any) -> None:
+    def test_missing_file_returns_complete_fallback(self, tmp_path: Path, caplog: Any) -> None:
+        with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
+            table = load_model_profiles(tmp_path / "missing.yaml")
+        _assert_fallback(table, caplog, "not found")
+
+    def test_unreadable_file_returns_complete_fallback(
+        self, tmp_path: Path, caplog: Any,
+    ) -> None:
         directory = tmp_path / "a-directory"
         directory.mkdir()
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(directory) is None
-        assert "unreadable" in caplog.text.lower()
+            table = load_model_profiles(directory)
+        _assert_fallback(table, caplog, "unreadable")
 
-    def test_malformed_yaml_returns_none(self, tmp_path: Path, caplog: Any) -> None:
+    def test_malformed_yaml_returns_complete_fallback(self, tmp_path: Path, caplog: Any) -> None:
         bad = tmp_path / "bad.yaml"
         bad.write_text("modes: [unclosed\n", encoding="utf-8")
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
-        assert "malformed" in caplog.text.lower()
+            table = load_model_profiles(bad)
+        _assert_fallback(table, caplog, "malformed")
 
-    def test_non_mapping_file_returns_none(self, tmp_path: Path, caplog: Any) -> None:
+    def test_non_mapping_file_returns_complete_fallback(
+        self, tmp_path: Path, caplog: Any,
+    ) -> None:
         bad = tmp_path / "bad.yaml"
         bad.write_text("- one\n- two\n", encoding="utf-8")
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
-        assert "mapping" in caplog.text.lower()
+            table = load_model_profiles(bad)
+        _assert_fallback(table, caplog, "mapping")
 
-    def test_missing_modes_returns_none(self, tmp_path: Path, caplog: Any) -> None:
+    def test_missing_modes_returns_complete_fallback(self, tmp_path: Path, caplog: Any) -> None:
         bad = tmp_path / "bad.yaml"
         bad.write_text("task_modes: {CHAT: off}\n", encoding="utf-8")
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
-        assert "'modes'" in caplog.text
+            table = load_model_profiles(bad)
+        _assert_fallback(table, caplog, "'modes'")
 
-    def test_missing_task_modes_returns_none(self, tmp_path: Path, caplog: Any) -> None:
+    def test_missing_task_modes_returns_complete_fallback(
+        self, tmp_path: Path, caplog: Any,
+    ) -> None:
         bad = tmp_path / "bad.yaml"
         bad.write_text(f"modes:\n  off: {_row_text()}\n", encoding="utf-8")
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
-        assert "'task_modes'" in caplog.text
+            table = load_model_profiles(bad)
+        _assert_fallback(table, caplog, "'task_modes'")
 
-    def test_mode_row_with_extra_key_returns_none(self, tmp_path: Path, caplog: Any) -> None:
+    def test_mode_row_with_extra_key_falls_back(self, tmp_path: Path, caplog: Any) -> None:
         bad = tmp_path / "bad.yaml"
         bad.write_text(
             f"modes:\n  off: {_row_text(seed=1)}\ntask_modes:\n  CHAT: off\n",
             encoding="utf-8",
         )
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
-        assert "fields" in caplog.text.lower()
+            table = load_model_profiles(bad)
+        _assert_fallback(table, caplog, "fields")
 
-    def test_mode_row_missing_key_returns_none(self, tmp_path: Path, caplog: Any) -> None:
+    def test_mode_row_missing_key_falls_back(self, tmp_path: Path, caplog: Any) -> None:
         row = _row_text()
         row = row.replace(", min_p: 0.0", "")
         bad = tmp_path / "bad.yaml"
@@ -145,28 +170,44 @@ class TestSamplingTable:
             encoding="utf-8",
         )
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
-        assert "fields" in caplog.text.lower()
+            table = load_model_profiles(bad)
+        _assert_fallback(table, caplog, "fields")
 
-    def test_mode_row_non_numeric_value_returns_none(self, tmp_path: Path, caplog: Any) -> None:
+    def test_mode_row_non_numeric_value_falls_back(self, tmp_path: Path, caplog: Any) -> None:
         bad = tmp_path / "bad.yaml"
         bad.write_text(
             f"modes:\n  off: {_row_text(temperature='hot')}\ntask_modes:\n  CHAT: off\n",
             encoding="utf-8",
         )
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
-        assert "numeric" in caplog.text.lower()
+            table = load_model_profiles(bad)
+        _assert_fallback(table, caplog, "numeric")
 
-    def test_task_mode_names_missing_mode_returns_none(self, tmp_path: Path, caplog: Any) -> None:
+    @pytest.mark.parametrize("bad_literal", [".nan", ".inf", "-.inf"])
+    def test_mode_row_non_finite_value_falls_back(
+        self, tmp_path: Path, caplog: Any, bad_literal: str,
+    ) -> None:
+        bad = tmp_path / "bad.yaml"
+        bad.write_text(
+            f"modes:\n  off: {_row_text(temperature=bad_literal)}\n"
+            "task_modes:\n  CHAT: off\n",
+            encoding="utf-8",
+        )
+        with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
+            table = load_model_profiles(bad)
+        _assert_fallback(table, caplog, "finite")
+
+    def test_task_mode_names_missing_mode_falls_back(
+        self, tmp_path: Path, caplog: Any,
+    ) -> None:
         bad = tmp_path / "bad.yaml"
         bad.write_text(
             f"modes:\n  off: {_row_text()}\ntask_modes:\n  CHAT: missing\n",
             encoding="utf-8",
         )
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
-        assert "missing mode" in caplog.text.lower()
+            table = load_model_profiles(bad)
+        _assert_fallback(table, caplog, "missing mode")
 
     def test_mode_for_task_case_insensitive_and_default(self, caplog: Any) -> None:
         table = _table()
@@ -207,13 +248,16 @@ class TestResolveEffectiveMode:
         assert mode == "off"
 
     @pytest.mark.parametrize("name", ["off", "low", "high"])
-    def test_loader_rejects_a_table_without_a_required_row(
+    def test_loader_falls_back_when_a_required_row_is_missing(
         self, tmp_path: Path, name: str,
     ) -> None:
         rows = {key: dict(row) for key, row in MODE_ROWS.items() if key != name}
         path = tmp_path / "table.yaml"
         path.write_text(yaml.safe_dump({"modes": rows, "task_modes": {}}), encoding="utf-8")
-        assert load_model_profiles(path) is None
+        table = load_model_profiles(path)
+        assert table is not None
+        assert table.modes == MODE_ROWS
+        assert table.task_modes == TASK_MODES
 
     def test_low_row_is_read(self) -> None:
         rows = {name: dict(row) for name, row in MODE_ROWS.items()}
@@ -590,6 +634,44 @@ class TestChatPayloads:
         assert capture.payload is not None
         assert capture.payload["reasoning_effort"] == "low"
         assert capture.payload["top_p"] == 0.95
+        events = _sse_events(response.text)
+        replaced = [d["data"] for name, d in events if name == "kinver.proxy.params_replaced"]
+        assert replaced, events
+        assert replaced[0]["mode"] == "low"
+
+    @pytest.mark.asyncio
+    async def test_dream_named_model_keeps_client_sampling(self, sampling_client: Any) -> None:
+        capture = _StreamCapture()
+        response = await _run_post(
+            sampling_client, capture,
+            body_extra={
+                "model": "professional",
+                "temperature": 0.11,
+                "top_p": 0.42,
+            },
+            dream=True,
+        )
+        assert response.status_code == 200, response.text
+        assert capture.payload is not None
+        assert capture.payload["temperature"] == 0.11
+        assert capture.payload["top_p"] == 0.42
+        for field in ("top_k", "min_p", "presence_penalty", "repetition_penalty"):
+            assert capture.payload[field] == THINKING_ROW[field], field
+        assert capture.payload["reasoning_effort"] == "low"
+        assert "kinver.proxy.params_replaced" not in response.text
+
+    @pytest.mark.asyncio
+    async def test_dream_auto_takes_the_full_mode_row(self, sampling_client: Any) -> None:
+        capture = _StreamCapture()
+        response = await _run_post(
+            sampling_client, capture,
+            body_extra={"temperature": 0.11, "top_p": 0.42},
+            dream=True,
+        )
+        assert response.status_code == 200, response.text
+        assert capture.payload is not None
+        for field, value in THINKING_ROW.items():
+            assert capture.payload[field] == value, field
         events = _sse_events(response.text)
         replaced = [d["data"] for name, d in events if name == "kinver.proxy.params_replaced"]
         assert replaced, events

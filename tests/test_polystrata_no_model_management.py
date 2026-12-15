@@ -388,6 +388,43 @@ async def test_failure_count_zero_job_keeps_partial_checkpoint() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure_count", [0, 1])
+async def test_null_partial_content_completes_with_empty_string(
+    failure_count: int,
+) -> None:
+    """A claimed job with a NULL partial_content column completes with ""."""
+    job = {
+        "id": f"null-checkpoint-job-{failure_count}",
+        "intent": "ARCHITECT",
+        "priority": 2,
+        "failure_count": failure_count,
+        "messages_json": '[{"role": "user", "content": "do direct work"}]',
+        "partial_content": None,
+    }
+    db = _OneShotDb(job)
+    spy = _SpySystemd()
+    state = proxy.AppState()
+    state.database = db
+    state.systemd = spy
+    state.active_priority = 2
+
+    task = asyncio.create_task(proxy.queue_worker(state))
+    for _ in range(200):
+        if db.completed is not None:
+            break
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert db.completed is not None
+    assert db.completed["finish_reason"] == "stop"
+    assert db.completed["full_content"] == ""
+    assert state.active_priority == 3
+    assert spy.forbidden_calls() == [], spy.calls
+
+
+@pytest.mark.asyncio
 async def test_chat_tool_skip_keeps_partial_checkpoint() -> None:
     """A claimed CHAT job completes with its stored checkpoint."""
     job = {

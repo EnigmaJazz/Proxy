@@ -358,7 +358,7 @@ async def queue_worker(state: AppState) -> None:
                 await db.complete_job(
                     job["id"],
                     finish_reason="stop",
-                    full_content=job.get("partial_content", ""),
+                    full_content=job.get("partial_content") or "",
                 )
                 state.active_priority = 3
                 continue
@@ -377,7 +377,7 @@ async def queue_worker(state: AppState) -> None:
                 await db.complete_job(
                     job["id"],
                     finish_reason="stop",
-                    full_content=job.get("partial_content", ""),
+                    full_content=job.get("partial_content") or "",
                 )
                 state.active_priority = 3
                 continue
@@ -394,7 +394,7 @@ async def queue_worker(state: AppState) -> None:
                 await db.complete_job(
                     job["id"],
                     finish_reason="stop",
-                    full_content=job.get("partial_content", ""),
+                    full_content=job.get("partial_content") or "",
                 )
                 state.active_priority = 3
                 continue

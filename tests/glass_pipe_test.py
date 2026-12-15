@@ -15,7 +15,7 @@ import pytest
 import yaml
 from gguf import GGUFWriter
 
-from profile_loader import SAMPLING_FIELDS, SamplingTable, load_model_profiles
+from profile_loader import SAMPLING_FIELDS, SamplingTable, default_sampling_table, load_model_profiles
 from tools.gguf_reader import GGUFReadError, read_gguf_metadata
 
 
@@ -145,36 +145,36 @@ class TestProfileLoader:
         assert table.sampling_for_mode("off") == OFF_ROW
         assert table.mode_for_task("CODE") == "high"
 
-    def test_load_missing_file_returns_none(
+    def test_load_missing_file_falls_back_to_builtin(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """A missing YAML degrades safely to None and logs a warning."""
+        """A missing YAML degrades safely to the built-in table and logs a warning."""
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
             result = load_model_profiles(tmp_path / "missing.yaml")
-        assert result is None
+        assert result == default_sampling_table()
         assert "not found" in caplog.text.lower()
 
-    def test_load_malformed_yaml_returns_none(
+    def test_load_malformed_yaml_falls_back_to_builtin(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Malformed YAML degrades safely to None and logs a warning."""
+        """Malformed YAML degrades safely to the built-in table and logs a warning."""
         bad = tmp_path / "bad.yaml"
         bad.write_text("modes: [unclosed\n", encoding="utf-8")
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
             result = load_model_profiles(bad)
-        assert result is None
+        assert result == default_sampling_table()
         assert "malformed" in caplog.text.lower()
 
-    def test_load_non_mapping_returns_none(
+    def test_load_non_mapping_falls_back_to_builtin(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         bad = tmp_path / "bad.yaml"
         bad.write_text("- one\n- two\n", encoding="utf-8")
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
+            assert load_model_profiles(bad) == default_sampling_table()
         assert "mapping" in caplog.text.lower()
 
-    def test_load_bad_row_returns_none(
+    def test_load_bad_row_falls_back_to_builtin(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         bad = tmp_path / "bad.yaml"
@@ -183,10 +183,10 @@ class TestProfileLoader:
             "task_modes": {"CHAT": "off"},
         }), encoding="utf-8")
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
+            assert load_model_profiles(bad) == default_sampling_table()
         assert "fields" in caplog.text.lower()
 
-    def test_load_unknown_task_mode_returns_none(
+    def test_load_unknown_task_mode_falls_back_to_builtin(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         bad = tmp_path / "bad.yaml"
@@ -195,7 +195,7 @@ class TestProfileLoader:
             "task_modes": {"CHAT": "missing"},
         }), encoding="utf-8")
         with caplog.at_level(logging.WARNING, logger="proxy.profile_loader"):
-            assert load_model_profiles(bad) is None
+            assert load_model_profiles(bad) == default_sampling_table()
         assert "missing mode" in caplog.text.lower()
 
 

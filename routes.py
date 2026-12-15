@@ -1399,7 +1399,7 @@ async def chat_completions(request: Request) -> Response:
             "DREAM",
             body=body,
             headers=headers,
-            has_image=_request_has_image(processed_messages),
+            has_image=bool(_typed_picture_parts(processed_messages)),
             table=state.sampling_table,
         )
         sampling = state.sampling_table.sampling_for_mode(mode) if state.sampling_table else {}
@@ -1710,7 +1710,10 @@ async def chat_completions(request: Request) -> Response:
         )
 
     # ---- Semantic cache check for factual queries ---------------------------
-    if classification.get("is_factual"):
+    # The text cache is for text answers only. A picture request never reads
+    # or writes it: the typed parts that gate the vision switch decide here.
+    has_picture = bool(_typed_picture_parts(processed_messages))
+    if classification.get("is_factual") and not has_picture:
         cached = await check_semantic_cache(user_text, True, db)
         if cached:
             logger.info("Returning cached response for factual query")
@@ -1815,7 +1818,7 @@ async def chat_completions(request: Request) -> Response:
         task_key,
         body=body,
         headers=headers,
-        has_image=_request_has_image(processed_messages),
+        has_image=bool(_typed_picture_parts(processed_messages)),
         table=state.sampling_table,
     )
     sampling = state.sampling_table.sampling_for_mode(mode) if state.sampling_table else {}
@@ -1943,7 +1946,7 @@ async def chat_completions(request: Request) -> Response:
         proxy_preamble=proxy_preamble,
         client_named_model=client_named_model,
         session_id=_resolve_session_id(processed_messages, request.app),
-        cache_query=user_text if classification.get("is_factual") else "",
+        cache_query=user_text if classification.get("is_factual") and not has_picture else "",
         chat_stream=chat_stream,
     )
     if not client_stream:

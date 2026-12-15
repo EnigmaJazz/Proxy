@@ -22,6 +22,7 @@ import proxy
 import routes
 from context_governance import _estimate_tokens
 from llm import UpstreamHTTPError
+from profile_loader import SamplingTable, default_sampling_table
 from tests.conftest import as_open, _NoOpCooling, _NoOpDatabase, _NoOpSystemd
 from tests.test_r1_sse_format import _make_profile_table
 
@@ -384,3 +385,163 @@ class TestPictureEndpoint:
             body_text = (await response.aread()).decode()
         assert response.status_code == 200, body_text
         assert capture.calls == 1
+
+
+def _task_mode_table() -> SamplingTable:
+    """Table where the IMAGE task maps to ``off`` instead of picture ``low``.
+
+    This makes the two path distinguishable in the outbound payload: the
+    task table gives ``off``/0.7, while a typed picture gives ``low``/1.0.
+    """
+    base = default_sampling_table()
+    return SamplingTable(
+        modes={name: dict(row) for name, row in base.modes.items()},
+        task_modes={**base.task_modes, "IMAGE": "off"},
+    )
+
+
+class TestPictureModeSelectionAndCache:
+    @pytest.mark.asyncio
+    async def test_inline_data_url_text_uses_task_mode_not_picture_low(
+        self, picture_client: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(proxy.app.state, "sampling_table", _task_mode_table())
+        capture = _Capture()
+        with patch("routes.open_chat_stream", new=as_open(capture)):
+            response = await picture_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "auto",
+                    "messages": [{
+                        "role": "user",
+                        "content": "see data:image/png;base64,AAAA",
+                    }],
+                    "stream": True,
+                },
+                headers={"Authorization": "Bearer agent-key"},
+            )
+            body_text = (await response.aread()).decode()
+        assert response.status_code == 200, body_text
+        assert capture.payload is not None
+        assert capture.payload["reasoning_effort"] == "off"
+        assert capture.payload["temperature"] == 0.7
+
+    @pytest.mark.asyncio
+    async def test_typed_picture_part_selects_low_mode(
+        self, picture_client: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(proxy.app.state, "sampling_table", _task_mode_table())
+        monkeypatch.setattr(routes, "VISION_ENABLED", True)
+        capture = _Capture()
+        with patch("routes.open_chat_stream", new=as_open(capture)):
+            response = await picture_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "auto",
+                    "messages": _picture_messages(),
+                    "stream": True,
+                },
+                headers={"Authorization": "Bearer agent-key"},
+            )
+            body_text = (await response.aread()).decode()
+        assert response.status_code == 200, body_text
+        assert capture.payload is not None
+        assert capture.payload["reasoning_effort"] == "low"
+        assert capture.payload["temperature"] == 1.0
+
+    @pytest.mark.asyncio
+    async def test_inline_data_url_text_with_client_model_has_no_low_mode(
+        self, picture_client: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(proxy.app.state, "sampling_table", _task_mode_table())
+        capture = _Capture()
+        with patch("routes.open_chat_stream", new=as_open(capture)):
+            response = await picture_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "professional",
+                    "messages": [{
+                        "role": "user",
+                        "content": "see data:image/png;base64,AAAA",
+                    }],
+                    "stream": True,
+                },
+                headers={"Authorization": "Bearer agent-key"},
+            )
+            body_text = (await response.aread()).decode()
+        assert response.status_code == 200, body_text
+        assert capture.payload is not None
+        assert capture.payload["reasoning_effort"] == "off"
+        assert capture.payload["temperature"] == 0.7
+
+    @pytest.mark.asyncio
+    async def test_picture_factual_request_skips_text_cache(
+        self, picture_client: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(routes, "VISION_ENABLED", True)
+        cache_read = AsyncMock(return_value=None)
+        cache_write = AsyncMock()
+        monkeypatch.setattr(routes, "check_semantic_cache", cache_read)
+        db = proxy.app.state.database
+        monkeypatch.setattr(db, "cache_store", cache_write)
+        messages = [
+            {"role": "user", "content": "what is the capital of France"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "describe this"},
+                {"type": "image_url", "image_url": {
+                    "url": _TINY_DATA_URL, "detail": "high",
+                }},
+            ]},
+        ]
+        capture = _Capture()
+        with patch("routes.open_chat_stream", new=as_open(capture)):
+            response = await picture_client.post(
+                "/v1/chat/completions",
+                json={"model": "auto", "messages": messages, "stream": True},
+                headers={"Authorization": "Bearer agent-key"},
+            )
+            body_text = (await response.aread()).decode()
+        assert response.status_code == 200, body_text
+        cache_read.assert_not_called()
+        cache_write.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_text_factual_request_reads_and_stores_cache(
+        self, picture_client: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cache_read = AsyncMock(return_value=None)
+        cache_write = AsyncMock()
+        classification: dict[str, Any] = {
+            "is_valid": True,
+            "intent": "CHAT",
+            "priority": 2,
+            "complexity": "low",
+            "project_name": "general",
+            "is_factual": True,
+            "tools_required": False,
+        }
+        monkeypatch.setattr(routes, "check_semantic_cache", cache_read)
+        monkeypatch.setattr(
+            routes, "classify_with_frontdesk",
+            AsyncMock(return_value=classification),
+        )
+        db = proxy.app.state.database
+        monkeypatch.setattr(db, "cache_store", cache_write)
+        capture = _Capture()
+        with patch("routes.open_chat_stream", new=as_open(capture)):
+            response = await picture_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "auto",
+                    "messages": [{
+                        "role": "user",
+                        "content": "what is the capital of France",
+                    }],
+                    "stream": True,
+                },
+                headers={"Authorization": "Bearer agent-key"},
+            )
+            body_text = (await response.aread()).decode()
+        assert response.status_code == 200, body_text
+        cache_read.assert_awaited_once()
+        cache_write.assert_awaited_once()

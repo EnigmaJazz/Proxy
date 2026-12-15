@@ -62,7 +62,7 @@ from context_governance import (
 )
 from search_enrichment import enrich_thin_search_results
 from image_downscale import downscale_images
-from profile_loader import SAMPLING_FIELDS
+from profile_loader import SAMPLING_FIELDS, SamplingTable
 from llm import (
     stream_llm,
     open_chat_stream,
@@ -499,8 +499,8 @@ def _typed_picture_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
     Only ``{"type": "image_url"}`` and ``{"type": "image"}`` parts count.
     String content and ``type: "text"`` parts are ignored even when they
     mention a data URL — mentioning an image in text is not a picture request.
-    Used for the vision switch and for picture validation; the looser
-    ``_request_has_image`` stays in place for the IMAGE routing bypass.
+    Used for the vision switch, picture validation and the IMAGE intent
+    branch; the looser ``_request_has_image`` has no production caller.
     """
     parts: list[dict[str, Any]] = []
     for msg in messages:
@@ -1053,6 +1053,7 @@ async def _reclassify_gated(
     user_text: str,
     *,
     port: int = 0,
+    sampling_table: Optional[SamplingTable] = None,
 ) -> dict[str, Any]:
     """Professional reclassification (user-approved 2026-08-09; gated
     2026-08-11): the 2B frontdesk under-judges complex work, so ask the
@@ -1081,7 +1082,7 @@ async def _reclassify_gated(
         return {}
     try:
         reclass = await reclassify_with_professional(
-            user_text, model_port=port,
+            user_text, model_port=port, sampling_table=sampling_table,
         )
     except (httpx.HTTPError, OSError, ValueError):
         return {}
@@ -1545,15 +1546,15 @@ async def chat_completions(request: Request) -> Response:
                 if m.get("role") in ("assistant", "tool")
                 and ("tool_calls" in m or m.get("role") == "tool")),
         )
-    elif _request_has_image(processed_messages):
-        # Image requests: the frontdesk classifier cannot see images and
-        # misroutes them (e.g. to CODE) from the text alone.  Force the
-        # IMAGE intent — always professional, with the image profile's
-        # sampling parameters (R17 lookup via the "image" bucket).
+    elif _typed_picture_parts(processed_messages):
+        # Only a typed picture part forces IMAGE: the frontdesk classifier
+        # cannot see a real image part and misroutes it (e.g. to CODE).
+        # A data:image/ URL mentioned in plain text is text, not a picture
+        # request; it keeps its normal task mode and sampling row.
         classification["intent"] = "IMAGE"
         classification["priority"] = 2
         logger.info(
-            "Image request detected — frontdesk bypassed, intent forced to IMAGE",
+            "Typed picture part detected — frontdesk bypassed, intent forced to IMAGE",
         )
     elif not lane_b and caller_type != "IDE":
         # Resolve the frontdesk port live from the systemd unit file so
@@ -1591,6 +1592,7 @@ async def chat_completions(request: Request) -> Response:
             reclass_port = await systemd_state.get_port("professional")
         reclass = await _reclassify_gated(
             classification, user_text, port=reclass_port,
+            sampling_table=state.sampling_table,
         )
     else:
         classification["intent"] = "CODE"
@@ -2152,11 +2154,14 @@ async def _event_stream(
             # A 200 can still carry an error after output started. Relay it
             # verbatim once, fail the job and stop: never replay the request.
             if "error" in chunk:
-                yield f"data: {json.dumps(chunk)}\n\n"
                 outcome = "failed"
+                upstream_error = True
                 if db:
                     await db.fail_job(job_id)
-                upstream_error = True
+                # Fail the job BEFORE the yield: a client that stops reading
+                # here closes the generator, so code after the yield never
+                # runs and cleanup must not leave a failed-less job.
+                yield f"data: {json.dumps(chunk)}\n\n"
                 break
 
             # ---- First chunk: step down cooling ------------------------------
@@ -3018,6 +3023,7 @@ async def _apply_coding_decision_gate(
                 assessment = await evaluate_coding_task(
                     _last_user_text(messages),
                     model_port=assessment_port,
+                    sampling_table=getattr(app.state, "sampling_table", None),
                 )
                 difficulty = assessment.get("difficulty", "")
                 recommendation = assessment.get("recommendation", "")

@@ -837,6 +837,50 @@ async def test_sse_error_event_fails_job_without_completion_or_cache(
     assert db.cached == [], "an error stream must not write a cache entry"
 
 
+@pytest.mark.asyncio
+async def test_sse_error_fails_job_when_client_closes_before_done() -> None:
+    """Closing at the first error chunk still leaves the job failed.
+
+    The fail write runs before the yield, so generator cleanup cannot turn
+    the outcome back into a client cancellation.
+    """
+    from routing import RouteDecision
+
+    db = _RecordingDb()
+    state = types.SimpleNamespace(
+        database=db,
+        systemd=_NoOpSystemd(),
+        cooler=_NoOpCooling(),
+        active_priority=3,
+    )
+    job_id = "early-close-error-job"
+    stream = routes._event_stream(
+        state=state,
+        app=proxy.app,
+        route=RouteDecision(model_key="professional", port=18600),
+        payload={"messages": [], "model": "professional"},
+        fwd_headers={},
+        job_id=job_id,
+        project_id="general",
+        processed_messages=[],
+        requested_model="auto",
+        hardware_path="gpu",
+        chat_stream=FakeChatStream(_queue_expiry_chunks()),
+    )
+    lines: list[str] = []
+    async for line in stream:
+        lines.append(line)
+        if '"error"' in line:
+            break
+    await stream.aclose()
+
+    assert any('"error"' in line for line in lines)
+    assert not any("[DONE]" in line for line in lines)
+    assert db.failed == [job_id]
+    assert db.completed == []
+    assert db.cached == []
+
+
 class _AcloseResponse:
     """Response double whose first close can be cancelled."""
 

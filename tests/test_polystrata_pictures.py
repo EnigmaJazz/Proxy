@@ -22,7 +22,7 @@ import proxy
 import routes
 from context_governance import _estimate_tokens
 from llm import UpstreamHTTPError
-from profile_loader import SamplingTable, default_sampling_table
+from profile_loader import SamplingTable, default_sampling_table, load_model_profiles
 from tests.conftest import as_open, _NoOpCooling, _NoOpDatabase, _NoOpSystemd
 from tests.test_r1_sse_format import _make_profile_table
 
@@ -425,6 +425,55 @@ class TestPictureModeSelectionAndCache:
         assert capture.payload is not None
         assert capture.payload["reasoning_effort"] == "off"
         assert capture.payload["temperature"] == 0.7
+
+    @pytest.mark.asyncio
+    async def test_inline_data_url_text_uses_shipped_task_mode(
+        self, picture_client: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """With the shipped table, a data URL in text keeps the CHAT row.
+
+        The shipped table maps CHAT to off (0.7) and IMAGE to low (1.0).
+        Old code forced IMAGE from the text and sent the low row.
+        """
+        from constants import PROJECT_ROOT
+
+        shipped = load_model_profiles(
+            PROJECT_ROOT / "config" / "model_profiles.yaml"
+        )
+        assert shipped.mode_for_task("IMAGE") == "low"
+        monkeypatch.setattr(proxy.app.state, "sampling_table", shipped)
+        monkeypatch.setattr(
+            "routes.classify_with_frontdesk",
+            AsyncMock(return_value={
+                "is_valid": True,
+                "intent": "CHAT",
+                "priority": 2,
+                "complexity": "low",
+                "project_name": "general",
+                "is_factual": False,
+                "tools_required": False,
+            }),
+        )
+        capture = _Capture()
+        with patch("routes.open_chat_stream", new=as_open(capture)):
+            response = await picture_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "auto",
+                    "messages": [{
+                        "role": "user",
+                        "content": "see data:image/png;base64,AAAA",
+                    }],
+                    "stream": True,
+                },
+                headers={"Authorization": "Bearer agent-key"},
+            )
+            body_text = (await response.aread()).decode()
+        assert response.status_code == 200, body_text
+        assert capture.payload is not None
+        assert capture.payload["reasoning_effort"] == "off"
+        assert capture.payload["temperature"] == 0.7
+        assert capture.payload["presence_penalty"] == 1.5
 
     @pytest.mark.asyncio
     async def test_typed_picture_part_selects_low_mode(

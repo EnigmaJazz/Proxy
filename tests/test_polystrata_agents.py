@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from profile_loader import SamplingTable, default_sampling_table
 from routing import evaluate_coding_task, reclassify_with_professional
 
 POLYSTRATA_PORT_EXPECTED = 18600
@@ -34,6 +35,21 @@ OFF_SAMPLING: dict[str, float] = {
     "presence_penalty": 1.5,
     "repetition_penalty": 1.0,
 }
+
+
+def _distinct_off_table() -> SamplingTable:
+    """Startup table whose off row differs from the built-in plan S3 row."""
+    base = default_sampling_table()
+    modes = {name: dict(row) for name, row in base.modes.items()}
+    modes["off"] = {
+        "temperature": 0.44,
+        "top_p": 0.55,
+        "top_k": 11,
+        "min_p": 0.12,
+        "presence_penalty": 1.23,
+        "repetition_penalty": 1.34,
+    }
+    return SamplingTable(modes=modes, task_modes=dict(base.task_modes))
 
 
 def _reply(text: str) -> dict[str, Any]:
@@ -85,6 +101,35 @@ class TestCodingGateChatCompletions:
             assert body[field] == value, field
         assert body["reasoning_effort"] == "off"
         assert body["response_format"] == {"type": "json_object"}
+
+    @pytest.mark.asyncio
+    async def test_uses_passed_table_off_row(self) -> None:
+        """The gate body carries the startup table's off row verbatim."""
+        table = _distinct_off_table()
+        with patch(
+            "llm.call_llm", new=AsyncMock(return_value=_json_reply(DEFAULTS)),
+        ) as mock_call:
+            await evaluate_coding_task(
+                "fix a typo in utils.py", sampling_table=table,
+            )
+
+        body = mock_call.await_args.args[1]
+        for field, value in table.sampling_for_mode("off").items():
+            assert body[field] == value, field
+        assert body["reasoning_effort"] == "off"
+
+    @pytest.mark.asyncio
+    async def test_no_table_uses_builtin_off_row(self) -> None:
+        """Without a passed table the built-in plan S3 off row applies."""
+        builtin = default_sampling_table().sampling_for_mode("off")
+        with patch(
+            "llm.call_llm", new=AsyncMock(return_value=_json_reply(DEFAULTS)),
+        ) as mock_call:
+            await evaluate_coding_task("fix a typo in utils.py")
+
+        body = mock_call.await_args.args[1]
+        for field, value in builtin.items():
+            assert body[field] == value, field
 
     @pytest.mark.asyncio
     async def test_timeout_returns_defaults(self) -> None:
@@ -188,6 +233,36 @@ class TestReclassifierChatCompletions:
             assert body[field] == value, field
         assert body["reasoning_effort"] == "off"
         assert "response_format" not in body
+
+    @pytest.mark.asyncio
+    async def test_uses_passed_table_off_row(self) -> None:
+        """The reclassifier body carries the startup table's off row."""
+        table = _distinct_off_table()
+        with patch(
+            "llm.call_llm", new=AsyncMock(return_value=_json_reply({})),
+        ) as mock_call:
+            await reclassify_with_professional(
+                "hello", sampling_table=table,
+            )
+
+        body = mock_call.await_args.args[1]
+        for field, value in table.sampling_for_mode("off").items():
+            assert body[field] == value, field
+        assert body["reasoning_effort"] == "off"
+        assert "response_format" not in body
+
+    @pytest.mark.asyncio
+    async def test_no_table_uses_builtin_off_row(self) -> None:
+        """Without a passed table the reclassifier uses the built-in row."""
+        builtin = default_sampling_table().sampling_for_mode("off")
+        with patch(
+            "llm.call_llm", new=AsyncMock(return_value=_json_reply({})),
+        ) as mock_call:
+            await reclassify_with_professional("hello")
+
+        body = mock_call.await_args.args[1]
+        for field, value in builtin.items():
+            assert body[field] == value, field
 
     @pytest.mark.asyncio
     async def test_no_legacy_port_in_source(self) -> None:

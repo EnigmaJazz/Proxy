@@ -49,7 +49,6 @@ from constants import (
     IDE_PASSTHROUGH_HEADER,
     LOOP_LIMITS,
     POLYSTRATA_PORT,
-    PROJECT_ROOT,
     ROUTE_MAP,
     _machine,
     _DREAM_FALLBACK_PHRASES,
@@ -57,7 +56,7 @@ from constants import (
     get_logger,
 )
 
-from profile_loader import SamplingTable, load_model_profiles
+from profile_loader import SamplingTable, default_sampling_table
 
 from database import Database
 from systemd import SystemdController
@@ -566,51 +565,38 @@ _CODING_DIFFICULTY_PROMPT = (
 
 
 # ---------------------------------------------------------------------------
-# Proxy-internal agent sampling (S3): one cached table read, full off row
+# Proxy-internal agent sampling (S3): caller's table, no file I/O here
 # ---------------------------------------------------------------------------
 
-_OFF_SAMPLING_FALLBACK: dict[str, float] = {
-    "temperature": 0.7,
-    "top_p": 0.80,
-    "top_k": 20,
-    "min_p": 0.0,
-    "presence_penalty": 1.5,
-    "repetition_penalty": 1.0,
-}
 
-
-@lru_cache(maxsize=1)
-def _proxy_internal_sampling_table() -> Optional[SamplingTable]:
-    """Load the hand-edited table once; never re-read it per request."""
-    return load_model_profiles(PROJECT_ROOT / "config" / "model_profiles.yaml")
-
-
-def _off_sampling_fields() -> dict[str, float]:
+def _off_sampling_fields(
+    sampling_table: Optional[SamplingTable] = None,
+) -> dict[str, float]:
     """Return the six-field off row for the coding gate and reclassifier.
 
     PolyStrata decodes greedily when the sampling fields are absent, so
-    these proxy-internal callers send the full row. A missing or invalid
-    table falls back to the plan S3 values.
+    these proxy-internal callers send the full row.  The caller passes the
+    startup table; without one, the built-in plan S3 row applies.  No file
+    is read on the request path.
     """
-    table = _proxy_internal_sampling_table()
-    if table is not None:
-        row = table.sampling_for_mode("off")
-        if row:
-            return dict(row)
-    return dict(_OFF_SAMPLING_FALLBACK)
+    table = sampling_table if sampling_table is not None else default_sampling_table()
+    return dict(table.sampling_for_mode("off"))
 
 
 async def evaluate_coding_task(
     user_text: str,
     model_port: int = 0,
+    sampling_table: Optional[SamplingTable] = None,
 ) -> dict[str, Any]:
     """Ask the PolyStrata server to judge a coding task's difficulty and
     recommend a route (opencode vs local).  Uses ``/v1/chat/completions``
     on ``POLYSTRATA_PORT``; the caller may pass any port.  The 2B frontdesk
     proved too weak for this judgment (it called a 12-file refactor
-    "low/local"), so the gate feeds professional.  Best-effort: on any
-    failure or a missed 15 s deadline it returns safe defaults (difficulty
-    medium, recommendation "local", reason "") so the gate still works.
+    "low/local"), so the gate feeds professional.  ``sampling_table`` is
+    the caller's startup table; without it the built-in plan S3 off row
+    applies.  No file is read here.  Best-effort: on any failure or a
+    missed 15 s deadline it returns safe defaults (difficulty medium,
+    recommendation "local", reason "") so the gate still works.
     """
     defaults: dict[str, Any] = {
         "difficulty": "medium",
@@ -629,7 +615,7 @@ async def evaluate_coding_task(
             "messages": [{"role": "user", "content": full_prompt}],
             "max_tokens": 256,
             "reasoning_effort": "off",
-            **_off_sampling_fields(),
+            **_off_sampling_fields(sampling_table),
             "response_format": {"type": "json_object"},
         }
         port = model_port or POLYSTRATA_PORT
@@ -729,6 +715,7 @@ def _safe_json_parse(text: str) -> Any:
 async def reclassify_with_professional(
     user_text: str,
     model_port: int = 0,
+    sampling_table: Optional[SamplingTable] = None,
 ) -> dict[str, Any]:
     """Ask the professional model to reclassify a request before answering.
 
@@ -737,9 +724,11 @@ async def reclassify_with_professional(
     SAME context the answering pass will use — the professional's
     KV-cache makes the reclassification preprocessing reusable by the
     answering call, so the added latency is the marginal decode, not a
-    full re-read.  The proxy then assigns the correct intent-based
-    sampling parameters to the actual answering call.  Best-effort: on
-    any failure returns {} so the frontdesk's classification stands.
+    full re-read.  ``sampling_table`` is the caller's startup table;
+    without it the built-in plan S3 off row applies.  No file is read
+    here.  The proxy then assigns the correct intent-based sampling
+    parameters to the actual answering call.  Best-effort: on any
+    failure returns {} so the frontdesk's classification stands.
     """
     defaults: dict[str, Any] = {}
     try:
@@ -766,7 +755,7 @@ async def reclassify_with_professional(
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 256,
             "reasoning_effort": "off",
-            **_off_sampling_fields(),
+            **_off_sampling_fields(sampling_table),
         }
         port = model_port or POLYSTRATA_PORT
         chat_result = await asyncio.wait_for(

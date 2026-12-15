@@ -2,8 +2,8 @@
 
 The proxy only resolves ports. It never starts, stops, restarts, swaps,
 unloads or probes a model service. These tests cover the port rule: every
-large-model domain resolves to the one PolyStrata port; Front Desk parses
-its own unit file and falls back to the fixed FRONTDESK_PORT.
+large-model domain resolves to the one PolyStrata port; Front Desk always
+uses the fixed FRONTDESK_PORT and no unit file is ever read.
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def systemd() -> tuple[Any, Any]:
 
 
 class TestGetPort:
-    """Port resolution only: one PolyStrata port, Front Desk from its unit."""
+    """Port resolution only: one PolyStrata port, fixed Front Desk port."""
 
     @pytest.mark.asyncio
     async def test_large_model_domains_resolve_to_polystrata(
@@ -56,22 +56,36 @@ class TestGetPort:
             assert await ctrl.get_port(domain) == fresh.POLYSTRATA_PORT
 
     @pytest.mark.asyncio
-    async def test_frontdesk_falls_back_without_unit_file(
+    async def test_frontdesk_uses_constant_without_unit_file(
         self, systemd: tuple[Any, Any], tmp_path: Path,
     ) -> None:
         fresh, _ = systemd
         ctrl = fresh.SystemdController(systemd_dir=str(tmp_path))
+        assert not (tmp_path / "llama-frontdesk.service").exists()
         assert await ctrl.get_port("frontdesk") == fresh.FRONTDESK_PORT
 
     @pytest.mark.asyncio
-    async def test_frontdesk_unit_port_is_parsed_and_cached(
+    async def test_frontdesk_ignores_unit_file_port(
         self, systemd: tuple[Any, Any], tmp_path: Path,
     ) -> None:
+        """A unit file with a different --port must not change Front Desk."""
         fresh, _ = systemd
         ctrl = fresh.SystemdController(systemd_dir=str(tmp_path))
         unit = tmp_path / "llama-frontdesk.service"
         unit.write_text("ExecStart=/x --port 13111\n", encoding="utf-8")
-        assert await ctrl.get_port("frontdesk") == 13111
+        assert await ctrl.get_port("frontdesk") == fresh.FRONTDESK_PORT
 
         unit.write_text("ExecStart=/x --port 13112\n", encoding="utf-8")
-        assert await ctrl.get_port("frontdesk") == 13111
+        assert await ctrl.get_port("frontdesk") == fresh.FRONTDESK_PORT
+
+    @pytest.mark.asyncio
+    async def test_nonexistent_systemd_dir_still_resolves_ports(
+        self, systemd: tuple[Any, Any], tmp_path: Path,
+    ) -> None:
+        """Both fixed ports resolve even when the systemd dir is absent."""
+        fresh, _ = systemd
+        missing = tmp_path / "does-not-exist"
+        ctrl = fresh.SystemdController(systemd_dir=str(missing))
+        assert not missing.exists()
+        assert await ctrl.get_port("frontdesk") == fresh.FRONTDESK_PORT
+        assert await ctrl.get_port("professional") == fresh.POLYSTRATA_PORT

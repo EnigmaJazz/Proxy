@@ -487,10 +487,16 @@ async def zram_keepalive_worker(state: AppState) -> None:
 
 async def _restore_pending_jobs(state: AppState) -> None:
     """
-    At startup, scan the database for jobs that were interrupted by a
-    previous crash (state = 'queued' or 'active') and log them.
+    At startup, read jobs left in 'queued' or 'active' state by a previous
+    crash and log them. This function only reads and logs: it does not
+    requeue, reset or process any job.
 
-    The queue worker will pick them up naturally on its next poll.
+    Whether the queue worker later claims them depends on their state. Its
+    ``dequeue_next`` selects only jobs with ``state = 'queued'`` (and
+    ``priority <= active_priority``) and marks them ``'active'``, so jobs
+    left 'queued' are claimed on the worker's next poll. Jobs left 'active'
+    are not selected by ``dequeue_next`` and stay stuck unless another path
+    requeues them.
     """
     db = state.database
     if db is None:

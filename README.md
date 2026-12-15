@@ -29,8 +29,7 @@ git switch --detach feat/polystrata-proxy
 sed -e 's|__PROXY_USER__|james|g' -e 's|__POLYSTRATA_ROOT__|/mnt/ai_storage/polystrata|g' polystrata.service | sudo tee /etc/systemd/system/polystrata.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now polystrata
-curl -s http://127.0.0.1:18600/health
-sudo systemctl start ai-proxy
+curl -sf http://127.0.0.1:18600/health; and sudo systemctl start ai-proxy
 curl -s http://127.0.0.1:13000/health
 ```
 

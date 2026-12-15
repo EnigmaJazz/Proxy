@@ -1,8 +1,8 @@
 """Endpoint and port-resolution contract for the single PolyStrata server.
 
 Covers S1 and S9: every large-model domain resolves to the one PolyStrata port,
-Front Desk resolves from its unit file with a fixed fallback, and ``/v1/models``
-is built from constants and never from systemd discovery.
+Front Desk always uses the fixed FRONTDESK_PORT (no unit file is read), and
+``/v1/models`` is built from constants and never from systemd discovery.
 
 No test in this file contacts a live port or runs systemctl.
 """
@@ -98,7 +98,8 @@ class TestGetPort:
         assert port != 13109
 
     @pytest.mark.asyncio
-    async def test_frontdesk_reads_unit_file_port(self, tmp_path: Path) -> None:
+    async def test_frontdesk_ignores_unit_file_port(self, tmp_path: Path) -> None:
+        """A unit file with a different --port must not change Front Desk."""
         _fresh, cls = _real_systemd()
         ctrl = cls(systemd_dir=str(tmp_path))
         unit = tmp_path / "llama-frontdesk.service"
@@ -106,25 +107,37 @@ class TestGetPort:
             'ExecStart=/usr/bin/llama-server --host 127.0.0.1 --port 13111\n',
             encoding="utf-8",
         )
-        assert await ctrl.get_port("frontdesk") == 13111
+        assert await ctrl.get_port("frontdesk") == constants.FRONTDESK_PORT
 
     @pytest.mark.asyncio
     async def test_frontdesk_without_unit_file_uses_13100(self, tmp_path: Path) -> None:
         _fresh, cls = _real_systemd()
         ctrl = cls(systemd_dir=str(tmp_path))
-        assert await ctrl.get_port("frontdesk") == 13100
+        assert not (tmp_path / "llama-frontdesk.service").exists()
+        assert await ctrl.get_port("frontdesk") == constants.FRONTDESK_PORT
 
     @pytest.mark.asyncio
     async def test_port_is_cached_after_first_lookup(self, tmp_path: Path) -> None:
-        """A changed unit file must not change an already-cached port."""
+        """The cached value stays stable even if a unit file appears later."""
         _fresh, cls = _real_systemd()
         ctrl = cls(systemd_dir=str(tmp_path))
+        assert await ctrl.get_port("frontdesk") == constants.FRONTDESK_PORT
+
         unit = tmp_path / "llama-frontdesk.service"
         unit.write_text("ExecStart=/x --port 13111\n", encoding="utf-8")
-        assert await ctrl.get_port("frontdesk") == 13111
+        assert await ctrl.get_port("frontdesk") == constants.FRONTDESK_PORT
 
-        unit.write_text("ExecStart=/x --port 13112\n", encoding="utf-8")
-        assert await ctrl.get_port("frontdesk") == 13111
+    @pytest.mark.asyncio
+    async def test_nonexistent_systemd_dir_still_resolves_ports(
+        self, tmp_path: Path,
+    ) -> None:
+        """Both fixed ports resolve even when the systemd dir is absent."""
+        _fresh, cls = _real_systemd()
+        missing = tmp_path / "no-such-dir"
+        ctrl = cls(systemd_dir=str(missing))
+        assert not missing.exists()
+        assert await ctrl.get_port("frontdesk") == constants.FRONTDESK_PORT
+        assert await ctrl.get_port("professional") == constants.POLYSTRATA_PORT
 
 
 def _expected_models() -> list[dict[str, Any]]:

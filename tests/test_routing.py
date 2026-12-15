@@ -14,7 +14,8 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from routing import _CODING_DIFFICULTY_PROMPT, evaluate_coding_task
+from constants import POLYSTRATA_PORT
+from routing import RouteDecision, _CODING_DIFFICULTY_PROMPT, evaluate_coding_task
 
 DEFAULTS = {
     "difficulty": "medium",
@@ -153,3 +154,11 @@ class TestEvaluateCodingTask:
 
         assert result["recommendation"] == "local"
         assert result["difficulty"] == "low"
+
+
+def test_route_decision_default_port_is_polystrata() -> None:
+    """The default RouteDecision port is the one PolyStrata port, not 8083."""
+    decision = RouteDecision()
+    assert decision.port == POLYSTRATA_PORT
+    assert decision.port == 18600
+    assert decision.port != 8083

@@ -49,6 +49,7 @@ from constants import (
     IDE_PASSTHROUGH_HEADER,
     LOOP_LIMITS,
     POLYSTRATA_PORT,
+    PROJECT_ROOT,
     ROUTE_MAP,
     _machine,
     _DREAM_FALLBACK_PHRASES,
@@ -56,7 +57,7 @@ from constants import (
     get_logger,
 )
 
-from profile_loader import SamplingTable
+from profile_loader import SamplingTable, load_model_profiles
 
 from database import Database
 from systemd import SystemdController
@@ -226,7 +227,7 @@ class RouteDecision:
         True if the task requires web search, file I/O, or shell commands.
     """
     model_key: str = "chatter"
-    port: int = 8083
+    port: int = POLYSTRATA_PORT
     is_cpu_fallback: bool = False
     hardware_path: str = "gpu"
     priority: int = 2
@@ -564,6 +565,41 @@ _CODING_DIFFICULTY_PROMPT = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Proxy-internal agent sampling (S3): one cached table read, full off row
+# ---------------------------------------------------------------------------
+
+_OFF_SAMPLING_FALLBACK: dict[str, float] = {
+    "temperature": 0.7,
+    "top_p": 0.80,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 1.5,
+    "repetition_penalty": 1.0,
+}
+
+
+@lru_cache(maxsize=1)
+def _proxy_internal_sampling_table() -> Optional[SamplingTable]:
+    """Load the hand-edited table once; never re-read it per request."""
+    return load_model_profiles(PROJECT_ROOT / "config" / "model_profiles.yaml")
+
+
+def _off_sampling_fields() -> dict[str, float]:
+    """Return the six-field off row for the coding gate and reclassifier.
+
+    PolyStrata decodes greedily when the sampling fields are absent, so
+    these proxy-internal callers send the full row. A missing or invalid
+    table falls back to the plan S3 values.
+    """
+    table = _proxy_internal_sampling_table()
+    if table is not None:
+        row = table.sampling_for_mode("off")
+        if row:
+            return dict(row)
+    return dict(_OFF_SAMPLING_FALLBACK)
+
+
 async def evaluate_coding_task(
     user_text: str,
     model_port: int = 0,
@@ -584,7 +620,8 @@ async def evaluate_coding_task(
 
     try:
         # PolyStrata only serves /v1/chat/completions (S7).  The gate keeps
-        # its JSON contract through the prompt and the raw_decode below.
+        # its JSON contract through response_format, the prompt and the
+        # raw_decode below.
         from llm import UpstreamHTTPError, UpstreamUnavailableError, call_llm
 
         full_prompt = _CODING_DIFFICULTY_PROMPT + "\n\nTask: " + user_text
@@ -592,6 +629,8 @@ async def evaluate_coding_task(
             "messages": [{"role": "user", "content": full_prompt}],
             "max_tokens": 256,
             "reasoning_effort": "off",
+            **_off_sampling_fields(),
+            "response_format": {"type": "json_object"},
         }
         port = model_port or POLYSTRATA_PORT
         result = await asyncio.wait_for(
@@ -727,6 +766,7 @@ async def reclassify_with_professional(
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 256,
             "reasoning_effort": "off",
+            **_off_sampling_fields(),
         }
         port = model_port or POLYSTRATA_PORT
         chat_result = await asyncio.wait_for(

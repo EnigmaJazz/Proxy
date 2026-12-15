@@ -143,6 +143,32 @@ class _StreamCapture:
         }
 
 
+class _RecordingAsyncClient:
+    """httpx.AsyncClient stand-in that records outbound POST URLs."""
+
+    def __init__(self) -> None:
+        self.posts: list[str] = []
+
+    async def __aenter__(self) -> "_RecordingAsyncClient":
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+    async def post(
+        self, url: str, json: dict[str, Any], timeout: float = 0,
+    ) -> object:
+        self.posts.append(url)
+        return object()
+
+
+class _PortSystemd:
+    """Port lookup only: Front Desk at 13100, PolyStrata at 18600."""
+
+    async def get_port(self, domain: str) -> int:
+        return {"frontdesk": 13100, "chatter": 18600}[domain]
+
+
 @pytest_asyncio.fixture
 async def spy_client(
     monkeypatch: pytest.MonkeyPatch,
@@ -350,3 +376,32 @@ def test_real_systemd_controller_exposes_no_service_management(name: str) -> Non
 
     ctrl = fresh.SystemdController()  # type: ignore[attr-defined]
     assert not hasattr(ctrl, name), name
+
+
+@pytest.mark.asyncio
+async def test_zram_keepalive_pings_only_front_desk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One keep-alive round posts only to Front Desk; PolyStrata stays
+    untouched.  Sleep stops the loop after one round — no 240 s wait."""
+    recorder = _RecordingAsyncClient()
+    monkeypatch.setattr(proxy.httpx, "AsyncClient", lambda: recorder)
+
+    sleeps = 0
+
+    async def _one_round(seconds: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps > 1:
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr(proxy.asyncio, "sleep", _one_round)
+
+    state = proxy.AppState()
+    state.systemd = _PortSystemd()  # type: ignore[assignment]
+
+    with pytest.raises(asyncio.CancelledError):
+        await proxy.zram_keepalive_worker(state)
+
+    assert recorder.posts == ["http://127.0.0.1:13100/completion"]
+    assert not any("18600" in url for url in recorder.posts)

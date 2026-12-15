@@ -261,7 +261,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Queue worker (processes enqueued jobs from the database)
     queue_task = asyncio.create_task(queue_worker(state))
 
-    # ZRAM keepalive (pings core models to prevent Linux swap-out)
+    # ZRAM keepalive (pings Front Desk only to prevent Linux swap-out)
     zram_task = asyncio.create_task(zram_keepalive_worker(state))
 
     # ---- 7. Restore pending jobs from database -----------------------------
@@ -437,17 +437,17 @@ async def queue_worker(state: AppState) -> None:
 
 
 # ---------------------------------------------------------------------------
-# ZRAM keepalive worker — pings core models to prevent swap-out
+# ZRAM keepalive worker — pings Front Desk to prevent swap-out
 # ---------------------------------------------------------------------------
 
 async def zram_keepalive_worker(state: AppState) -> None:
     """
-    Periodically pings core CPU-resident models (frontdesk, chatter)
-    to prevent Linux from swapping them out of RAM to ZRAM.
+    Periodically pings the Front Desk CPU-resident model to prevent
+    Linux from swapping it out of RAM to ZRAM. PolyStrata is not pinged.
 
     Runs every 240 seconds (4 minutes).
     """
-    core_domains = ["frontdesk", "chatter"]
+    core_domains = ["frontdesk"]
     systemd = state.systemd
 
     if systemd is None:

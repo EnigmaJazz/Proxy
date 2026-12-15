@@ -26,6 +26,15 @@ DEFAULTS: dict[str, Any] = {
     "reason": "",
 }
 
+OFF_SAMPLING: dict[str, float] = {
+    "temperature": 0.7,
+    "top_p": 0.80,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 1.5,
+    "repetition_penalty": 1.0,
+}
+
 
 def _reply(text: str) -> dict[str, Any]:
     """Wrap a raw model answer in the ``call_llm`` response shape."""
@@ -61,6 +70,21 @@ class TestCodingGateChatCompletions:
         assert body["reasoning_effort"] == "off"
         assert len(body["messages"]) == 1
         assert body["messages"][0]["role"] == "user"
+
+    @pytest.mark.asyncio
+    async def test_sends_off_sampling_and_json_response_format(self) -> None:
+        """The gate body carries all six off-mode sampling fields plus the
+        json_object response format; best-effort handling is unchanged."""
+        with patch(
+            "llm.call_llm", new=AsyncMock(return_value=_json_reply(DEFAULTS)),
+        ) as mock_call:
+            await evaluate_coding_task("fix a typo in utils.py")
+
+        body = mock_call.await_args.args[1]
+        for field, value in OFF_SAMPLING.items():
+            assert body[field] == value, field
+        assert body["reasoning_effort"] == "off"
+        assert body["response_format"] == {"type": "json_object"}
 
     @pytest.mark.asyncio
     async def test_timeout_returns_defaults(self) -> None:
@@ -149,6 +173,21 @@ class TestReclassifierChatCompletions:
         assert result["parameters"]["temperature"] == 0.01
         assert result["parameters"]["top_p"] == 0.5
         assert result["parameters"]["thinking_budget_tokens"] == 4096
+
+    @pytest.mark.asyncio
+    async def test_sends_off_sampling_without_response_format(self) -> None:
+        """The reclassifier keeps its prompt contract: all six off-mode
+        sampling fields, no json_object response format."""
+        with patch(
+            "llm.call_llm", new=AsyncMock(return_value=_json_reply({})),
+        ) as mock_call:
+            await reclassify_with_professional("hello")
+
+        body = mock_call.await_args.args[1]
+        for field, value in OFF_SAMPLING.items():
+            assert body[field] == value, field
+        assert body["reasoning_effort"] == "off"
+        assert "response_format" not in body
 
     @pytest.mark.asyncio
     async def test_no_legacy_port_in_source(self) -> None:

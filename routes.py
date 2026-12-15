@@ -2106,6 +2106,8 @@ async def _event_stream(
     # Stays "unknown" if the generator is closed early (client disconnect
     # delivered as GeneratorExit) so the finally block can mark the job.
     outcome = "unknown"
+    # An SSE error event after a 200 ends the stream with failure semantics.
+    upstream_error = False
     stream_source: Optional[AsyncIterator[dict[str, Any]]] = None
     try:
         # ---- Yield proxy-injected preamble events -------------------------
@@ -2146,6 +2148,17 @@ async def _event_stream(
                 headers=fwd_headers,
             )
         async for chunk in stream_source:
+            # ---- Upstream SSE error event (e.g. queue expiry) ----------------
+            # A 200 can still carry an error after output started. Relay it
+            # verbatim once, fail the job and stop: never replay the request.
+            if "error" in chunk:
+                yield f"data: {json.dumps(chunk)}\n\n"
+                outcome = "failed"
+                if db:
+                    await db.fail_job(job_id)
+                upstream_error = True
+                break
+
             # ---- First chunk: step down cooling ------------------------------
             if not first_chunk_seen:
                 first_chunk_seen = True
@@ -2379,21 +2392,23 @@ async def _event_stream(
                 pending_tool_calls = {}
 
         # ---- Stream completed successfully ----------------------------------
-        outcome = "completed"
-        if db:
-            await db.complete_job(
-                job_id,
-                finish_reason="stop",
-                full_content="".join(full_content),
-            )
-            # Populate the semantic cache for factual queries so a repeated
-            # question is answered from cache without waking the GPU — the
-            # frontdesk's ``is_factual`` signal finally pays for itself.
-            if cache_query and route.is_factual and full_content:
-                try:
-                    await db.cache_store(cache_query, "".join(full_content))
-                except (sqlite3.Error, OSError, ValueError):
-                    logger.debug("Semantic cache store failed (non-critical)")
+        # An SSE error event already failed the job: no completion, no cache.
+        if not upstream_error:
+            outcome = "completed"
+            if db:
+                await db.complete_job(
+                    job_id,
+                    finish_reason="stop",
+                    full_content="".join(full_content),
+                )
+                # Populate the semantic cache for factual queries so a repeated
+                # question is answered from cache without waking the GPU — the
+                # frontdesk's ``is_factual`` signal finally pays for itself.
+                if cache_query and route.is_factual and full_content:
+                    try:
+                        await db.cache_store(cache_query, "".join(full_content))
+                    except (sqlite3.Error, OSError, ValueError):
+                        logger.debug("Semantic cache store failed (non-critical)")
         yield "data: [DONE]\n\n"
 
     # AGENTS.md rule 10 permits `except Exception` at the terminal SSE

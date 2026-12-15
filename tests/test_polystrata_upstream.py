@@ -4,6 +4,7 @@ The transport doubles here are in-process only: no test contacts a real port.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import types
 from typing import Any, AsyncIterator, Optional
@@ -249,13 +250,25 @@ async def test_connect_error_exhausts_retries(
 
 
 class _RecordingDb(_NoOpDatabase):
-    """No-op database that records failed jobs."""
+    """No-op database that records job outcomes and cache writes."""
 
     def __init__(self) -> None:
         self.failed: list[str] = []
+        self.completed: list[dict[str, Any]] = []
+        self.cached: list[tuple[str, str]] = []
 
     async def fail_job(self, job_id: str, *args: Any, **kwargs: Any) -> None:
         self.failed.append(job_id)
+
+    async def complete_job(
+        self, job_id: str, **kwargs: Any,
+    ) -> None:
+        self.completed.append({"job_id": job_id, **kwargs})
+
+    async def cache_store(
+        self, query: str, answer: str, *args: Any, **kwargs: Any,
+    ) -> None:
+        self.cached.append((query, answer))
 
 
 @pytest_asyncio.fixture
@@ -773,3 +786,118 @@ async def test_mid_stream_upstream_error_gives_non_streaming_client_error_status
     assert body["error"]["code"] == "queue_wait_timeout"
     assert "Queue wait expired" in body["error"]["message"]
     assert len(opened) == 1
+
+
+@pytest.mark.asyncio
+async def test_sse_error_event_fails_job_without_completion_or_cache(
+    upstream_client: tuple[Any, _RecordingDb],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One error chunk reaches the client; the job fails, no completion/cache."""
+    client, db = upstream_client
+    # Make the cache path reachable: a normal finish would store this answer.
+    factual = {
+        "is_valid": True,
+        "intent": "CHAT",
+        "priority": 2,
+        "complexity": "low",
+        "project_name": "general",
+        "is_factual": True,
+        "tools_required": False,
+    }
+    monkeypatch.setattr(
+        "routes.classify_with_frontdesk", AsyncMock(return_value=factual),
+    )
+    opened: list[dict[str, Any]] = []
+    failed_before = len(db.failed)
+
+    async def _open(**kwargs: Any) -> FakeChatStream:
+        opened.append(kwargs.get("payload") or {})
+        return FakeChatStream(_queue_expiry_chunks())
+
+    monkeypatch.setattr("routes.open_chat_stream", _open)
+    response = await client.post(
+        "/v1/chat/completions", json=_request(), headers=_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert "text/event-stream" in response.headers.get("content-type", "")
+    error_lines = [
+        line for line in response.text.splitlines()
+        if line.startswith("data: ") and '"error"' in line
+    ]
+    assert len(error_lines) == 1
+    error = json.loads(error_lines[0][len("data: "):])["error"]
+    assert error["type"] == "rate_limit_error"
+    assert error["code"] == "queue_wait_timeout"
+    assert response.text.count("data: [DONE]") == 1
+    assert len(opened) == 1, "a mid-stream error must not replay the request"
+    assert len(db.failed) == failed_before + 1
+    assert db.completed == [], "an error stream must not complete the job"
+    assert db.cached == [], "an error stream must not write a cache entry"
+
+
+class _AcloseResponse:
+    """Response double whose first close can be cancelled."""
+
+    def __init__(self, cancel_first: bool = False) -> None:
+        self.calls = 0
+        self.cancel_first = cancel_first
+
+    def aiter_lines(self) -> AsyncIterator[str]:
+        async def _lines() -> AsyncIterator[str]:
+            return
+            yield ""  # pragma: no cover - keeps this an async generator
+        return _lines()
+
+    async def aclose(self) -> None:
+        self.calls += 1
+        if self.cancel_first and self.calls == 1:
+            raise asyncio.CancelledError()
+
+
+class _AcloseClient:
+    """Client double that counts close calls."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def aclose(self) -> None:
+        self.calls += 1
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_aclose_closes_client_on_cancellation() -> None:
+    """A cancelled response close still closes the client and re-raises."""
+    response = _AcloseResponse(cancel_first=True)
+    client = _AcloseClient()
+    stream = llm.ChatStream(
+        response, client, endpoint="professional",  # type: ignore[arg-type]
+    )
+
+    task = asyncio.create_task(stream.aclose())
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert client.calls == 1, "cancellation must not leak the client"
+    assert stream._closed is False, "a cancelled close is not a complete close"
+
+    await stream.aclose()
+    assert stream._closed is True
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_aclose_is_noop_after_success() -> None:
+    """A second aclose after a complete close does not close twice."""
+    response = _AcloseResponse()
+    client = _AcloseClient()
+    stream = llm.ChatStream(
+        response, client, endpoint="professional",  # type: ignore[arg-type]
+    )
+
+    await stream.aclose()
+    await stream.aclose()
+
+    assert response.calls == 1
+    assert client.calls == 1
+    assert stream._closed is True

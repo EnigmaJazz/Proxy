@@ -186,11 +186,21 @@ class ChatStream:
         """Close the response and its client. Safe to call more than once."""
         if self._closed:
             return
+        try:
+            with contextlib.suppress(Exception):
+                await self._response.aclose()
+            with contextlib.suppress(Exception):
+                await self._client.aclose()
+        except asyncio.CancelledError:
+            # A cancelled close must not leak the client. Finish both closes
+            # with suppression, keep _closed False, then re-raise so the
+            # caller's task stays cancelled.
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await self._response.aclose()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await self._client.aclose()
+            raise
         self._closed = True
-        with contextlib.suppress(Exception):
-            await self._response.aclose()
-        with contextlib.suppress(Exception):
-            await self._client.aclose()
 
 
 _RETRYABLE_STATUS = frozenset({409, 429, 503})

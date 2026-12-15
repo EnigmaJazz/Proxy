@@ -353,6 +353,74 @@ async def test_early_failure_completes_locally_without_cloud(
     assert spy.forbidden_calls() == [], spy.calls
 
 
+@pytest.mark.asyncio
+async def test_failure_count_zero_job_keeps_partial_checkpoint() -> None:
+    """A claimed failure_count=0 job completes with its stored checkpoint."""
+    job = {
+        "id": "direct-job",
+        "intent": "ARCHITECT",
+        "priority": 2,
+        "failure_count": 0,
+        "messages_json": '[{"role": "user", "content": "do direct work"}]',
+        "partial_content": "partial direct answer",
+    }
+    db = _OneShotDb(job)
+    spy = _SpySystemd()
+    state = proxy.AppState()
+    state.database = db
+    state.systemd = spy
+    state.active_priority = 2
+
+    task = asyncio.create_task(proxy.queue_worker(state))
+    for _ in range(200):
+        if db.completed is not None:
+            break
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert db.completed is not None
+    assert db.completed["finish_reason"] == "stop"
+    assert db.completed["full_content"] == "partial direct answer"
+    assert state.active_priority == 3
+    assert spy.forbidden_calls() == [], spy.calls
+
+
+@pytest.mark.asyncio
+async def test_chat_tool_skip_keeps_partial_checkpoint() -> None:
+    """A claimed CHAT job completes with its stored checkpoint."""
+    job = {
+        "id": "chat-checkpoint-job",
+        "intent": "CHAT",
+        "priority": 2,
+        "failure_count": 0,
+        "messages_json": '[{"role": "user", "content": "chat work"}]',
+        "partial_content": "partial chat answer",
+    }
+    db = _OneShotDb(job)
+    spy = _SpySystemd()
+    state = proxy.AppState()
+    state.database = db
+    state.systemd = spy
+    state.active_priority = 2
+
+    task = asyncio.create_task(proxy.queue_worker(state))
+    for _ in range(200):
+        if db.completed is not None:
+            break
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert db.completed is not None
+    assert db.completed["finish_reason"] == "stop"
+    assert db.completed["full_content"] == "partial chat answer"
+    assert state.active_priority == 3
+    assert spy.forbidden_calls() == [], spy.calls
+
+
 @pytest.mark.parametrize(
     "name",
     (

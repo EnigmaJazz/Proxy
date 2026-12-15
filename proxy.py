@@ -353,11 +353,12 @@ async def queue_worker(state: AppState) -> None:
                     "Job %s skipped by queue worker (intent=%s — handled by direct stream)",
                     job["id"], intent,
                 )
-                # Mark as completed so it doesn't get re-dequeued endlessly
+                # Mark as completed so it doesn't get re-dequeued endlessly;
+                # keep any stored partial_content checkpoint.
                 await db.complete_job(
                     job["id"],
                     finish_reason="stop",
-                    full_content="",
+                    full_content=job.get("partial_content", ""),
                 )
                 state.active_priority = 3
                 continue
@@ -365,7 +366,8 @@ async def queue_worker(state: AppState) -> None:
             # ---- failure_count=0: handled by the direct stream -------------
             # The direct SSE path enqueues and serves these jobs itself.  The
             # queue worker only marks them done so they cannot be dequeued
-            # again; it never starts, swaps or unloads a local model.
+            # again; a stored partial_content checkpoint is kept, not replaced
+            # with an empty string. It never starts, swaps or unloads a model.
             if failure_count == 0:
                 logger.info(
                     "Job %s skipped by queue worker (failure_count=0 "
@@ -375,7 +377,7 @@ async def queue_worker(state: AppState) -> None:
                 await db.complete_job(
                     job["id"],
                     finish_reason="stop",
-                    full_content="",
+                    full_content=job.get("partial_content", ""),
                 )
                 state.active_priority = 3
                 continue

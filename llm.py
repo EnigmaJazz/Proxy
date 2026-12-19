@@ -7,7 +7,6 @@ Handles:
 - Token counting & estimation
 - Multi-provider failover (local Systemd → OpenRouter cloud)
 - Transparent provider metadata injection
-- Legacy completions endpoint (``call_model``) for CPU-bound classifiers
 
 IMPORTANT DESIGN RULE (Glass Pipe Rule):
     This module MUST NOT inject, alter, or sanitize the text content of
@@ -15,9 +14,8 @@ IMPORTANT DESIGN RULE (Glass Pipe Rule):
     Prompting is strictly the responsibility of the client software.
 
     The proxy may ONLY generate prompts for its own internal routing tasks
-    (e.g. the 2B Front Desk classification or emergency Loop-Breaker
-    system interventions).  Role prompts loaded via ``load_role_prompt``
-    are restricted to proxy-internal call sites.
+    (e.g. the coding-decision gate assessment or emergency Loop-Breaker
+    system interventions). Routing classification is deterministic and local.
 
 All network calls are async (httpx) and designed to run under uvloop.
 
@@ -35,7 +33,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import re
 from collections.abc import Awaitable, Callable
 from typing import Optional, Any, AsyncIterator
@@ -46,9 +43,6 @@ from constants import (
     OPENROUTER_API_KEY,
     OPENROUTER_SITE_URL,
     OPENROUTER_SITE_NAME,
-    PROMPTS_DIR,
-    PROJECT_ROOT,
-    STOP_SEQS,
     MAX_RETRIES,
     RETRY_DELAY,
     REQUEST_TIMEOUT,
@@ -74,39 +68,6 @@ def estimate_tokens(text: str) -> int:
     Used for context-window budgeting, not for billing.
     """
     return len(_TOKEN_RE.findall(text))
-
-
-# ---------------------------------------------------------------------------
-# Role prompt loading (PROXY-INTERNAL USE ONLY)
-#
-#   These prompts MUST NOT be injected into frontend-initiated requests.
-#   They are reserved for proxy-internal classifiers (frontdesk,
-#   loop-breaker) that the proxy controls entirely.
-# ---------------------------------------------------------------------------
-
-def load_role_prompt(role_name: str) -> str:
-    """
-    Load a role prompt from disk for proxy-internal use.
-
-    Prefers the repo-local copy (``<repo>/prompts/{role_name}.txt`` —
-    versioned with the proxy), then falls back to the external
-    ``PROMPTS_DIR`` copy.  Returns a generic fallback string if neither
-    exists.
-
-    IMPORTANT: This function is restricted to proxy-internal call sites.
-    Do NOT use it to modify frontend-supplied messages.
-    """
-    candidates = [
-        os.path.join(str(PROJECT_ROOT), "prompts", f"{role_name}.txt"),
-        os.path.join(PROMPTS_DIR, f"{role_name}.txt"),
-    ]
-    for prompt_path in candidates:
-        try:
-            with open(prompt_path, "r") as f:
-                return f.read()
-        except FileNotFoundError:
-            continue
-    return f"You are the {role_name} AI."
 
 
 # ---------------------------------------------------------------------------
@@ -176,8 +137,6 @@ class ChatStream:
                 self._first_chunk_seen = True
                 if self._endpoint == "cloud":
                     pass  # No local cooling for cloud
-                elif self._endpoint == "frontdesk":
-                    await self._set_cooling("cpu", CoolingPreset.GENERATION)
                 else:
                     await self._set_cooling("gpu", CoolingPreset.GENERATION)
             return chunk
@@ -520,96 +479,6 @@ def _inject_provider_metadata(
         "model": model,
         "fallback": fallback_used,
     }
-
-
-# ---------------------------------------------------------------------------
-# Legacy completions endpoint (CPU-bound proxy-internal classifiers)
-# ---------------------------------------------------------------------------
-
-async def call_model(
-    port: int,
-    prompt: str,
-    profile: str = "analytical",
-    max_tokens: int = 2048,
-) -> str:
-    """
-    Legacy completions endpoint for utility AI (frontdesk).
-    Strictly forces ``thinking_budget_tokens=0`` to prevent reasoning
-    overhead on CPU-bound classifiers.
-
-    Parameters
-    ----------
-    port : int
-        TCP port of the llama.cpp server.
-    prompt : str
-        The raw prompt text (may include proxy-internal role prompts).
-    profile : str
-        One of ``"analytical"``, ``"deterministic"``, ``"json_gbnf"``,
-        ``"json_gbnf_difficulty"``.
-    max_tokens : int
-        Maximum tokens to generate.
-
-    Returns
-    -------
-    str
-        The generated text content, or ``""`` on failure.
-    """
-    payload: dict[str, Any] = {
-        "prompt": prompt,
-        "n_predict": max_tokens,
-        "cache_prompt": True,
-        "stop": STOP_SEQS,
-        "thinking_budget_tokens": 0,
-    }
-
-    if profile == "deterministic":
-        payload.update({"temperature": 0.0})
-    elif profile == "json_gbnf":
-        payload.update({
-            "temperature": 0.0,
-            "json_schema": {
-                "type": "object",
-                "properties": {
-                    "is_valid": {"type": "boolean"},
-                    "intent": {"type": "string"},
-                    "priority": {"type": "string"},
-                    "complexity": {"type": "string"},
-                    "project_name": {"type": "string"},
-                    "is_factual": {"type": "boolean"},
-                    "tools_required": {"type": "boolean"},
-                },
-            },
-        })
-    elif profile == "json_gbnf_difficulty":
-        payload.update({
-            "temperature": 0.0,
-            "json_schema": {
-                "type": "object",
-                "required": ["difficulty", "recommendation", "reason"],
-                "properties": {
-                    "difficulty": {"type": "string"},
-                    "recommendation": {
-                        "type": "string",
-                        "enum": ["opencode", "local"],
-                    },
-                    "reason": {"type": "string"},
-                },
-            },
-        })
-    else:
-        payload.update({"temperature": 0.2, "top_p": 1.0})
-
-    async with httpx.AsyncClient() as client:
-        try:
-            response = await client.post(
-                f"http://127.0.0.1:{port}/completion",
-                json=payload,
-                timeout=300,
-            )
-            return response.json().get("content", "")
-        except (httpx.HTTPError, json.JSONDecodeError):
-            logger.exception("call_model failed on port %d", port)
-            return ""
 
 
 # ---------------------------------------------------------------------------

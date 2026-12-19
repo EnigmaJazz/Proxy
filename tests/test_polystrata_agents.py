@@ -1,10 +1,9 @@
 """Regression tests for the PolyStrata-backed proxy-internal agents (S7/C3).
 
-The coding gate and the reclassifier must use /v1/chat/completions through
-``llm.call_llm``, never the legacy ``/completion`` endpoint.  Both are
-best-effort: a missed 15 s deadline returns safe defaults, and a caller
-cancellation must propagate.  Every test patches ``llm.call_llm`` — no test
-contacts a real port.
+The coding gate must use /v1/chat/completions through ``llm.call_llm``, never
+the legacy ``/completion`` endpoint. It is best-effort: a missed 15 s deadline
+returns safe defaults, and a caller cancellation must propagate. Every test
+patches ``llm.call_llm`` — no test contacts a real port.
 """
 from __future__ import annotations
 
@@ -17,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from profile_loader import SamplingTable, default_sampling_table
-from routing import evaluate_coding_task, reclassify_with_professional
+from routing import evaluate_coding_task
 
 POLYSTRATA_PORT_EXPECTED = 18600
 
@@ -181,122 +180,3 @@ class TestCodingGateChatCompletions:
             assert await evaluate_coding_task("write a small script") == DEFAULTS
 
 
-class TestReclassifierChatCompletions:
-    @pytest.mark.asyncio
-    async def test_reclassify_uses_polystrata_port(self) -> None:
-        """The reclassifier uses ``/chat/completions`` on port 18600 and
-        keeps its intent, priority and complexity clamping."""
-        answer = {
-            "intent": "code",
-            "priority": 1,
-            "complexity": "high",
-            "parameters": {
-                "temperature": 0.01,
-                "top_p": 0.5,
-                "thinking_budget_tokens": 4096,
-            },
-        }
-        with patch(
-            "llm.call_llm", new=AsyncMock(return_value=_json_reply(answer)),
-        ) as mock_call:
-            result = await reclassify_with_professional("refactor the module")
-
-        mock_call.assert_awaited_once()
-        args = mock_call.await_args.args
-        assert args[0] == "professional"
-        body = args[1]
-        assert mock_call.await_args.kwargs["port"] == POLYSTRATA_PORT_EXPECTED
-        assert mock_call.await_args.kwargs["port"] != 13109
-        assert body["max_tokens"] == 256
-        assert body["reasoning_effort"] == "off"
-        assert len(body["messages"]) == 1
-        assert body["messages"][0]["role"] == "user"
-        assert "refactor the module" in body["messages"][0]["content"]
-        assert result["intent"] == "CODE"
-        assert result["priority"] == 1
-        assert result["complexity"] == "high"
-        assert result["parameters"]["temperature"] == 0.01
-        assert result["parameters"]["top_p"] == 0.5
-        assert result["parameters"]["thinking_budget_tokens"] == 4096
-
-    @pytest.mark.asyncio
-    async def test_sends_off_sampling_without_response_format(self) -> None:
-        """The reclassifier keeps its prompt contract: all six off-mode
-        sampling fields, no json_object response format."""
-        with patch(
-            "llm.call_llm", new=AsyncMock(return_value=_json_reply({})),
-        ) as mock_call:
-            await reclassify_with_professional("hello")
-
-        body = mock_call.await_args.args[1]
-        for field, value in OFF_SAMPLING.items():
-            assert body[field] == value, field
-        assert body["reasoning_effort"] == "off"
-        assert "response_format" not in body
-
-    @pytest.mark.asyncio
-    async def test_uses_passed_table_off_row(self) -> None:
-        """The reclassifier body carries the startup table's off row."""
-        table = _distinct_off_table()
-        with patch(
-            "llm.call_llm", new=AsyncMock(return_value=_json_reply({})),
-        ) as mock_call:
-            await reclassify_with_professional(
-                "hello", sampling_table=table,
-            )
-
-        body = mock_call.await_args.args[1]
-        for field, value in table.sampling_for_mode("off").items():
-            assert body[field] == value, field
-        assert body["reasoning_effort"] == "off"
-        assert "response_format" not in body
-
-    @pytest.mark.asyncio
-    async def test_no_table_uses_builtin_off_row(self) -> None:
-        """Without a passed table the reclassifier uses the built-in row."""
-        builtin = default_sampling_table().sampling_for_mode("off")
-        with patch(
-            "llm.call_llm", new=AsyncMock(return_value=_json_reply({})),
-        ) as mock_call:
-            await reclassify_with_professional("hello")
-
-        body = mock_call.await_args.args[1]
-        for field, value in builtin.items():
-            assert body[field] == value, field
-
-    @pytest.mark.asyncio
-    async def test_no_legacy_port_in_source(self) -> None:
-        """The retired professional port must not remain in the function."""
-        assert "13109" not in inspect.getsource(reclassify_with_professional)
-
-    @pytest.mark.asyncio
-    async def test_timeout_returns_empty_defaults(self) -> None:
-        """A missed deadline leaves the frontdesk classification in place."""
-        with patch(
-            "llm.call_llm", new=AsyncMock(side_effect=TimeoutError("busy")),
-        ):
-            assert await reclassify_with_professional("hello") == {}
-
-    @pytest.mark.parametrize("status", [429, 503])
-    @pytest.mark.asyncio
-    async def test_busy_upstream_returns_empty_defaults(self, status: int) -> None:
-        """A busy upstream (429 and 503) returns empty defaults, so the frontdesk classification stands."""
-        from llm import UpstreamHTTPError
-
-        with patch(
-            "llm.call_llm",
-            new=AsyncMock(side_effect=UpstreamHTTPError(status, "busy", retry_after=1)),
-        ) as mock_call:
-            assert await reclassify_with_professional("hello") == {}
-
-        mock_call.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_caller_cancellation_propagates(self) -> None:
-        """A caller cancellation must not be swallowed by the reclassifier."""
-        with patch(
-            "llm.call_llm",
-            new=AsyncMock(side_effect=asyncio.CancelledError()),
-        ):
-            with pytest.raises(asyncio.CancelledError):
-                await reclassify_with_professional("hello")

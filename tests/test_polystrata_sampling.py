@@ -416,7 +416,7 @@ async def _run_post(
     body.update(body_extra or {})
     headers = {"Authorization": "Bearer agent-key", **(headers_extra or {})}
     with patch("routes.open_chat_stream", new=as_open(capture)), \
-         patch("routes.classify_with_frontdesk", new=AsyncMock(return_value=_classification(intent))), \
+         patch("routes.classify_request", new=AsyncMock(return_value=_classification(intent))), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=dream)):
         response = await client.post("/v1/chat/completions", json=body, headers=headers)
         await response.aread()
@@ -600,21 +600,13 @@ class TestChatPayloads:
             assert "thinking_budget_tokens" not in capture.payload
 
     @pytest.mark.asyncio
-    async def test_reclassifier_temperature_ignored_but_intent_kept(
-        self, sampling_client: Any, monkeypatch: pytest.MonkeyPatch,
+    async def test_classifier_code_intent_drives_sampling(
+        self, sampling_client: Any,
     ) -> None:
-        async def _reclass(
-            classification: dict[str, Any], *_args: Any, **_kwargs: Any,
-        ) -> dict[str, Any]:
-            classification["intent"] = "CODE"
-            return {
-                "intent": "CODE",
-                "parameters": {"temperature": 0.01, "thinking_budget_tokens": 9999},
-            }
-
-        monkeypatch.setattr("routes._reclassify_gated", _reclass)
+        """An auto CODE request takes the table's high row; no second opinion
+        overrides the intent or injects sampling values."""
         capture = _StreamCapture()
-        response = await _run_post(sampling_client, capture)
+        response = await _run_post(sampling_client, capture, intent="CODE")
         assert response.status_code == 200, response.text
         assert capture.payload is not None
         assert capture.payload["temperature"] == 1.0

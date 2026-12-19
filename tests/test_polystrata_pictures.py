@@ -370,7 +370,7 @@ class TestPictureEndpoint:
         }
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=classification),
              ):
             response = await picture_client.post(
@@ -443,7 +443,7 @@ class TestPictureModeSelectionAndCache:
         assert shipped.mode_for_task("IMAGE") == "low"
         monkeypatch.setattr(proxy.app.state, "sampling_table", shipped)
         monkeypatch.setattr(
-            "routes.classify_with_frontdesk",
+            "routes.classify_request",
             AsyncMock(return_value={
                 "is_valid": True,
                 "intent": "CHAT",
@@ -571,7 +571,7 @@ class TestPictureModeSelectionAndCache:
         }
         monkeypatch.setattr(routes, "check_semantic_cache", cache_read)
         monkeypatch.setattr(
-            routes, "classify_with_frontdesk",
+            routes, "classify_request",
             AsyncMock(return_value=classification),
         )
         db = proxy.app.state.database

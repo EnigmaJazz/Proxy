@@ -3,9 +3,11 @@
 ## What this is
 
 An OpenAI-compatible front for one PolyStrata large-model server
-(`127.0.0.1:18600`, model `qwen4-35b-a3b-ud-iq4_xs`) plus the
-`llama-frontdesk` classifier (`127.0.0.1:13100`). Only request parameters vary
-by task type. The proxy never starts, stops or swaps a model service.
+(`127.0.0.1:18600`, model `qwen4-35b-a3b-ud-iq4_xs`). Intent classification is
+deterministic and local: word-boundary rules on the cleaned latest user turn
+select the task type, with fast paths for Dream v2, compaction and scheduled
+cron prompts. Only request parameters vary by task type. The proxy never
+starts, stops or swaps a model service.
 
 ## Development
 

@@ -89,7 +89,7 @@ def _make_profile_table() -> SamplingTable:
 
 
 def _classification() -> dict[str, Any]:
-    """Return a deterministic CHAT classification from the frontdesk."""
+    """Return a deterministic CHAT classification from the classifier."""
     return {
         "is_valid": True,
         "intent": "CHAT",
@@ -170,7 +170,7 @@ class TestClientNamedModel:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ), \
              patch(
@@ -201,7 +201,7 @@ class TestClientNamedModel:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ), \
              patch(
@@ -237,7 +237,7 @@ class TestClientNamedModel:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ), \
              patch(
@@ -318,7 +318,7 @@ class TestTriageMessage:
         assert "13109" in msg
         # The classifier's suggestion is preserved as context, not the
         # primary classification claim.
-        assert "frontdesk suggested CHAT" in msg
+        assert "classifier suggested CHAT" in msg
 
     def test_client_override_mentions_correct_intent(self) -> None:
         """The classifier's intent is shown for context, regardless of
@@ -329,8 +329,8 @@ class TestTriageMessage:
                 self._route(model_key="professional", intent=classified_intent),
                 client_named_model=True,
             )
-            assert f"frontdesk suggested {classified_intent}" in msg, (
-                f"expected 'frontdesk suggested {classified_intent}' in {msg!r}"
+            assert f"classifier suggested {classified_intent}" in msg, (
+                f"expected 'classifier suggested {classified_intent}' in {msg!r}"
             )
             assert "classified as" not in msg, (
                 f"override message must not say 'classified as': {msg!r}"

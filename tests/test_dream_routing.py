@@ -19,6 +19,11 @@ from profile_loader import SAMPLING_FIELDS, SamplingTable
 from tests.conftest import as_open, _NoOpDatabase
 
 
+DREAM_V2_PROMPT = (
+    "You are running Dream. Review the complete Conversation History range "
+    "below and update existing memory."
+)
+
 _OFF_SAMPLING: dict[str, float] = {
     "temperature": 0.7, "top_p": 1.0, "top_k": 20, "min_p": 0.0,
     "presence_penalty": 1.5, "repetition_penalty": 1.0,
@@ -184,7 +189,7 @@ async def test_dream_params_replaced_only_lists_applied_fields(
 
 @pytest.mark.asyncio
 async def test_non_dream_chat_uses_chat_profile(dream_client: Any) -> None:
-    """A normal request goes through the frontdesk path, not the dream one."""
+    """A normal request goes through the classifier path, not the dream one."""
     capture = _StreamCapture()
     classification = {
         "is_valid": True,
@@ -196,7 +201,7 @@ async def test_non_dream_chat_uses_chat_profile(dream_client: Any) -> None:
         "tools_required": False,
     }
     with patch("routes.open_chat_stream", new=as_open(capture)), \
-         patch("routes.classify_with_frontdesk", new=AsyncMock(return_value=classification)), \
+         patch("routes.classify_request", new=AsyncMock(return_value=classification)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=False)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -504,4 +509,37 @@ async def test_stream_omitted_returns_json_chat_completion(
     body = resp.json()
     assert body["object"] == "chat.completion"
     assert body["choices"][0]["message"]["role"] == "assistant"
+
+
+@pytest.mark.asyncio
+async def test_dream_v2_prompt_routes_dream_and_skips_gate(
+    dream_client: Any,
+) -> None:
+    """A full Dream v2 prompt is detected locally and bypasses both the
+    classifier and the coding gate; the job is enqueued at background
+    priority with intent DREAM."""
+    capture = _StreamCapture()
+    db = _RecordingDatabase()
+    proxy.app.state.database = db
+
+    classifier = AsyncMock(side_effect=AssertionError("classifier must be skipped"))
+    gate = AsyncMock(return_value=None)
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
+         patch("routes.classify_request", new=classifier), \
+         patch("routes._apply_coding_decision_gate", new=gate):
+        resp = await dream_client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": DREAM_V2_PROMPT}],
+                "stream": True,
+            },
+        )
+
+    assert resp.status_code == 200
+    classifier.assert_not_called()
+    gate.assert_not_awaited()
+    assert db.last_enqueue is not None
+    assert db.last_enqueue["intent"] == "DREAM"
+    assert db.last_enqueue["priority"] == 3
 

@@ -1,7 +1,7 @@
 """Image-request routing: IMAGE intent → professional with the low mode.
 
 Image requests must never reach the opencode bridge (its model has no
-vision) or be misrouted to CODE by the text-only frontdesk classifier.
+vision) or be misrouted to CODE by the text classifier.
 The proxy forces the IMAGE intent, routes to professional, and selects the
 ``low`` mode from the hand-edited sampling table.
 """

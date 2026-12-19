@@ -284,7 +284,7 @@ async def upstream_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tupl
     proxy.app.state.sampling_table = None
     monkeypatch.setattr("routes.is_dream_process", AsyncMock(return_value=False))
     monkeypatch.setattr(
-        "routes.classify_with_frontdesk",
+        "routes.classify_request",
         AsyncMock(return_value={
             "is_valid": True,
             "intent": "CHAT",
@@ -806,7 +806,7 @@ async def test_sse_error_event_fails_job_without_completion_or_cache(
         "tools_required": False,
     }
     monkeypatch.setattr(
-        "routes.classify_with_frontdesk", AsyncMock(return_value=factual),
+        "routes.classify_request", AsyncMock(return_value=factual),
     )
     opened: list[dict[str, Any]] = []
     failed_before = len(db.failed)

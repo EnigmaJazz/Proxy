@@ -26,12 +26,11 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent
 # ---------------------------------------------------------------------------
 # Runtime context windows — operator-declared n_ctx per model
 # ---------------------------------------------------------------------------
-# One PolyStrata server serves every large-model task type. Its window is
-# 65,536 tokens for prompt and output together; context governance snips below
-# that cap so the input leaves room for the answer. Front Desk keeps its own
-# smaller window. These are runtime budgets, not GGUF native context sizes.
+# One PolyStrata server serves every task type. Every key shares the same
+# 131,072-token runtime budget; context governance snips below that cap so
+# the input leaves room for the answer. These are runtime budgets, not GGUF
+# native context sizes.
 RUNTIME_CONTEXT_WINDOWS: dict[str, int] = {
-    "frontdesk": 12_288,
     "chatter": 131_072,
     "professional": 131_072,
     "scholar": 131_072,
@@ -130,14 +129,13 @@ FRONTEND_KEYS: dict[str, str] = {
 
 # ---------------------------------------------------------------------------
 # Single PolyStrata server (S1) — one host, port, URL and upstream model name.
-# Every large-model task type uses this server; Front Desk keeps its own port.
+# Every task type uses this server; classification is deterministic and local.
 # ---------------------------------------------------------------------------
 POLYSTRATA_HOST: str = "127.0.0.1"
 POLYSTRATA_PORT: int = 18600
 POLYSTRATA_BASE_URL: str = "http://127.0.0.1:18600/v1"
 POLYSTRATA_MODEL: str = "qwen4-35b-a3b-ud-iq4_xs"
 POLYSTRATA_HEALTH_URL: str = "http://127.0.0.1:18600/health"
-FRONTDESK_PORT: int = 13100
 # PolyStrata refuses more than four stop sequences in a chat payload.
 MAX_STOP_SEQUENCES: int = 4
 
@@ -155,7 +153,7 @@ MAX_STOP_SEQUENCES: int = 4
 #     3. ``LLAMA_ENDPOINTS`` (this dict, hard-coded fallback)
 #
 #   The endpoints below serve as:
-#     - Documentation of the one PolyStrata server and the Front Desk server
+#     - Documentation of the one PolyStrata server
 #     - A fallback if port resolution fails (port=0)
 #     - An auditable reference without access to a running machine
 #
@@ -163,8 +161,6 @@ MAX_STOP_SEQUENCES: int = 4
 # ---------------------------------------------------------------------------
 
 LLAMA_ENDPOINTS: dict[str, str] = {
-    # Front Desk — its own CPU server. 8081 is SearXNG, not Front Desk.
-    "frontdesk":    "http://127.0.0.1:13100/v1/chat/completions",
     # Every large-model key uses the same PolyStrata server.
     "chatter":      POLYSTRATA_BASE_URL + "/chat/completions",
     "professional": POLYSTRATA_BASE_URL + "/chat/completions",
@@ -178,8 +174,8 @@ LLAMA_ENDPOINTS: dict[str, str] = {
 
 # All client-pickable model keys. Derived from LLAMA_ENDPOINTS (excluding
 # "cloud" which has no local systemd unit). Used by routes.py to validate
-# client-named model requests before overriding the frontdesk-classified
-# route (R19 client-named-model override).
+# client-named model requests before overriding the deterministically
+# classified route (R19 client-named-model override).
 ALL_MODEL_KEYS: tuple[str, ...] = tuple(
     key for key in LLAMA_ENDPOINTS if key != "cloud"
 )
@@ -499,12 +495,10 @@ TOOL_KEYWORDS: frozenset[str] = frozenset({
     "run command", "execute",
 })
 
-# Safety-net keywords that force a CHAT classification to CODE.  The 2B
-# frontdesk sometimes misses explicit coding requests (e.g. "write a
-# python script") even though the prompt defines CODE; this deterministic
-# layer catches the common code-writing phrasings.  Over-detection is safe:
-# CODE and CHAT both route to Professional — the difference is the
-# coding-decision gate, the code profile, and the triage message.
+# Keywords that indicate a coding request for the deterministic classifier.
+# Bare "cron" is deliberately excluded: scheduled jobs are background work,
+# not code.  Over-detection is bounded: CODE and CHAT both route to
+# Professional; the difference is the coding gate and the code profile.
 CODE_KEYWORDS: frozenset[str] = frozenset({
     # Code-writing verbs
     "write a script", "write a python", "write python", "write a program",
@@ -515,10 +509,10 @@ CODE_KEYWORDS: frozenset[str] = frozenset({
     "write a wrapper", "wrapper script", "script to", "monitor and time",
     "time requests",
     # Conversational references to an existing script + automation intent
-    # (the 2B misses these without explicit "write a" verbs):
+    # (a bare keyword net misses these without explicit "write a" verbs):
     "the script", "my script", "this script", "that script",
     "script run", "make the script", "check for update script",
-    "run automatically", "automatically on login", "on login", "cron",
+    "run automatically", "automatically on login", "on login",
     "implement a", "implement the", "refactor", "refactoring",
     "debug", "debugging", "compile", "lint", "code review",
     "review this code", "review the code",
@@ -538,31 +532,16 @@ CODE_KEYWORDS: frozenset[str] = frozenset({
     "function that", "function called", "class called", "class that",
     "method that", "function returns", "function takes",
     "python code that", "code that",
-    # Add/edit verbs (the 2B and the original list both missed "add a
+    # Add/edit verbs (a verb-only net misses "add a
     # function to utils.py that parses JSON" — "parses json" ≠ "parse json"):
     "add a function", "add a class", "add a method", "add function",
     "add a new function", "add a helper", "add a utility",
     "parses json", "parsing json",
 })
 
-# Keywords that force ``is_factual`` for obvious factual phrasings.  The 2B
-# frontdesk's is_factual is unreliable (it marked "what is the capital of
-# france" as non-factual), which starves the semantic cache.  This net makes
-# the cache actually populate and serve repeat factual questions without
-# waking the GPU.
-# Safety-net keywords that force a CHAT classification to SCHOLAR.  The 2B
-# frontdesk misses deep-research phrasings ("compare transformer
-# architectures BERT vs GPT vs T5" came back CHAT), and SCHOLAR routes to
-# a DIFFERENT model (scholar, port 8086) — unlike CHAT/TOOL/CODE which all
-# collapse onto professional.  This net is the only thing standing between
-# a research request and the wrong specialist, so it must be aggressive.
-# Over-detection risk is bounded: a plain chat query rarely contains both
-# a comparison verb AND a technical/abstract noun.
-# VERB/phrase-driven only.  Bare technical nouns ("model", "architecture",
-# "approach", "framework", "method") are deliberately excluded: they appear
-# in ordinary chat ("what model of laptop should I buy") and would misroute
-# plain conversation to the heavy scholar model.  The comparison/research
-# verbs are rare enough in casual chat that over-detection stays bounded.
+# Keywords that mark a deep-research request for the SCHOLAR specialist.
+# VERB/phrase-driven only: bare technical nouns ("model", "architecture",
+# "approach") occur in ordinary chat and must not misroute it.
 SCHOLAR_KEYWORDS: frozenset[str] = frozenset({
     # Comparison / analysis verbs
     "compare", "comparison", "versus", " vs ", "analyze", "analysis",
@@ -587,6 +566,54 @@ FACTUAL_KEYWORDS: frozenset[str] = frozenset({
 })
 
 # ---------------------------------------------------------------------------
+# Deterministic classifier markers and keyword sets
+#
+# These are matched with compiled word-boundary regexes on the cleaned latest
+# user turn. Background markers are checked BEFORE intent scoring so a cron
+# or compaction prompt can never fire the coding gate.
+# ---------------------------------------------------------------------------
+
+DREAM_V2_MARKERS: frozenset[str] = frozenset({
+    "you are running dream",
+    "review the complete conversation history range below",
+    "update existing memory",
+})
+
+COMPACTION_MARKERS: frozenset[str] = frozenset({
+    "create a compact replacement checkpoint",
+    "[archived context summary]",
+})
+
+SCHEDULED_CRON_MARKERS: frozenset[str] = frozenset({
+    "scheduled cron job triggered",
+    "execute this scheduled cron job now",
+})
+
+ARCHITECT_KEYWORDS: frozenset[str] = frozenset({
+    "microservice architecture", "distributed architecture",
+    "system design", "scalability", "design a microservice",
+    "plan the refactoring of a monolith", "refactoring of a monolith",
+    "architecture design", "technical architecture", "architecture rfc",
+    "high-level design", "service decomposition",
+})
+
+CREATIVE_KEYWORDS: frozenset[str] = frozenset({
+    "short story", "poem", "poetry", "screenplay", "creative writing",
+    "fictional", "haiku", "limerick", "write a story", "compose a song",
+})
+
+PROFESSIONAL_KEYWORDS: frozenset[str] = frozenset({
+    "project proposal", "technical spec", "technical specification",
+    "rfc", "cover letter", "executive summary", "draft an email",
+    "business plan", "project plan", "formal report",
+})
+
+CODING_VERBS: frozenset[str] = frozenset({
+    "write", "create", "fix", "debug", "refactor", "implement", "edit",
+    "modify", "parse", "compile", "generate", "add",
+})
+
+# ---------------------------------------------------------------------------
 # ROUTE_MAP: classified intent → local model endpoint key
 #
 #   CHAT      → professional (35B MoE)
@@ -598,8 +625,8 @@ FACTUAL_KEYWORDS: frozenset[str] = frozenset({
 #   CREATIVE  → creative (long-form creative writing)
 #   ARCHITECT → architect (complex multi-stage planning)
 #
-#   Lane B (IDE passthrough) ALWAYS goes to professional regardless
-#   of intent — the frontdesk is bypassed entirely.
+#   Lane B (IDE passthrough) ALWAYS goes to professional regardless of intent.
+#   DREAM is background work and also goes to professional.
 # ---------------------------------------------------------------------------
 ROUTE_MAP: dict[str, str] = {
     "CHAT":         "professional",
@@ -610,19 +637,19 @@ ROUTE_MAP: dict[str, str] = {
     "PROFESSIONAL": "professional",
     "CREATIVE":     "creative",
     "ARCHITECT":    "architect",
+    "DREAM":        "professional",  # background consolidation / compaction
 }
 
 # Heavy GPU models (require VRAM allocation, can't be quickly swapped)
 HEAVY_MODELS: set[str] = {"professional", "coder", "creative", "scholar", "architect"}
 
 # CPU-only models (always resident, never hot-swapped)
-CPU_MODELS: set[str] = {"frontdesk"}
+CPU_MODELS: set[str] = set()
 
 # Human-readable model labels for user-facing triage/status messages.
 # Single source of truth shared by _build_triage_message and the
 # cold-start feedback in the streaming path.
 MODEL_LABELS: dict[str, str] = {
-    "frontdesk":    "Front Desk (2B classifier)",
     "chatter":      "Chatter (9B fast chat)",
     "professional": "Professional (35B MoE)",
     "coder":        "Coder (27B Dense)",

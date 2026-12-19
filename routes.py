@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import json
 import re
 import sqlite3
@@ -42,7 +43,6 @@ from constants import (
     ALL_MODEL_KEYS,
     BRIDGE_MODEL_KEYS,
     POLYSTRATA_PORT,
-    FRONTDESK_PORT,
     CODE_KEYWORDS,
     CPU_MODELS,
     FACTUAL_KEYWORDS,
@@ -82,14 +82,15 @@ from routing import (
     RouteDecision,
     discriminate_caller,
     is_lane_b,
-    classify_with_frontdesk,
+    classify_request,
     evaluate_coding_task,
     resolve_route_for_lane_a,
     detect_tool_loops,
     check_semantic_cache,
     extract_project_context,
     is_dream_process,
-    reclassify_with_professional,
+    is_noise_text,
+    strip_runtime_metadata,
     normalize_effort,
     resolve_effective_mode,
 )
@@ -336,54 +337,23 @@ def _last_user_text(messages: list[dict[str, Any]]) -> str:
 def _looks_like_gibberish(text: str) -> bool:
     """True when the text has fewer than two alphabetic words — the
     profile of complete nonsense (e.g. ``asdfghjkl12345!!!@@@``).  Used as
-    a guard so the 2B frontdesk's ``is_valid=False`` cannot false-positive
+    a guard so the deterministic classifier's ``is_valid=False`` cannot false-positive
     on short-but-meaningful multi-word queries (a lone ``help`` IS
-    intercepted when the frontdesk says invalid).  The ``[role]:`` labels
+    intercepted when the classifier says invalid).  The ``[role]:`` labels
     from the context dump are stripped first so they don't count as words.
     """
     stripped = re.sub(r"\[[^\]]+\]:\s*", "", text or "")
     return len(re.findall(r"[a-zA-Z]+", stripped)) < 2
 
 
-# Keyboard-row substrings that almost never appear in real words — a
-# reliable pure-alpha keyboard-mash signature (e.g. "asdfghjkl").
-_KEYBOARD_MASH: tuple[str, ...] = ("qwerty", "asdf", "zxcv")
-
-
 def _is_deterministic_noise(text: str) -> bool:
-    """Strong, frontdesk-independent nonsense detection.
+    """Unicode-safe nonsense detection.
 
-    Fewer than two alphabetic words WITH digits or punctuation
-    (``asdfghjkl12345!!!@@@``); or a single long vowel-poor token /
-    keyboard-row mash (``asdfghjkl``, ``qwertyuiop``).  Empty input is
-    NOT noise — empty ``user_text`` occurs in legitimate background
-    requests (e.g. nanobot status/heartbeat polls whose frontdesk call
-    failed), and intercepting them with a "couldn't understand"
-    clarification pollutes the client's stored history and later feeds
-    garbage to the dream/memory-consolidation cycle.  Pure short alpha
-    tokens (``help``, ``hi``) are NOT noise either; those fall back to
-    the frontdesk's ``is_valid`` judgment.
+    Delegates to :func:`routing.is_noise_text`: genuine keyboard mash is
+    noise, while empty input, short valid replies and non-Latin text are
+    not. ``[role]:`` labels are stripped before the check.
     """
-    stripped = re.sub(r"\[[^\]]+\]:\s*", "", text or "").strip()
-    if not stripped:
-        return False  # empty → skip interception (see docstring)
-    words = re.findall(r"[a-zA-Z]+", stripped)
-    if len(words) >= 2:
-        return False
-    if re.search(r"[0-9!@#$%^&*()_+=|~`<>?{}\[\]\\/]", stripped):
-        return True
-    if words:
-        word = words[0].lower()
-        # Keyboard-row mash ("asdfghjkl", "qwertyuiop", "zxcvbnm")
-        if any(seq in word for seq in _KEYBOARD_MASH):
-            return True
-        # Long vowel-poor token (≤1 vowel in ≥6 letters) — keyboard mash
-        # like "asdfghjkl" has no natural vowel ratio.
-        if len(word) >= 6:
-            vowels = sum(1 for ch in word if ch in "aeiou")
-            if vowels <= 1:
-                return True
-    return False
+    return is_noise_text(text)
 
 
 async def _plain_completion(text: str, client_stream: bool) -> Response:
@@ -468,7 +438,7 @@ def _request_has_image(messages: list[dict[str, Any]]) -> bool:
 
     Detects typed image parts (OpenAI ``{"type": "image_url"}`` and
     Anthropic ``{"type": "image"}``) and inline base64
-    (``data:image/...``) in any user/tool content.  The frontdesk
+    (``data:image/...``) in any user/tool content.  The text
     classifier only sees flattened text, so image requests must be
     classified HERE (as IMAGE → professional) before it can misroute
     them (e.g. to CODE) from the text alone.
@@ -689,8 +659,8 @@ async def list_models(request: Request) -> JSONResponse:
     Return the fixed OpenAI-compatible model list (S1/S9).
 
     The list comes from constants only: proxy-managed ``auto``, every
-    client-visible model key on the one PolyStrata server (Front Desk excepted),
-    and the opencode bridge keys. Installed systemd units are not discovery
+    client-visible model key on the one PolyStrata server, and the opencode
+    bridge keys. Installed systemd units are not discovery
     source, so ``scan_models()`` is never called here and ``app.state.systemd``
     is not needed.
     """
@@ -702,17 +672,11 @@ async def list_models(request: Request) -> JSONResponse:
     }]
 
     for key in ALL_MODEL_KEYS:
-        if key == "frontdesk":
-            owner = "frontdesk"
-            port = FRONTDESK_PORT
-        else:
-            owner = "polystrata"
-            port = POLYSTRATA_PORT
         models.append({
             "id": key,
             "object": "model",
-            "owned_by": owner,
-            "port": port,
+            "owned_by": "polystrata",
+            "port": POLYSTRATA_PORT,
         })
 
     for key in sorted(BRIDGE_MODEL_KEYS):
@@ -1048,60 +1012,6 @@ def _priming_caller_for(headers: dict[str, str], caller_type: str) -> str:
     return caller_type or "unknown"
 
 
-async def _reclassify_gated(
-    classification: dict[str, Any],
-    user_text: str,
-    *,
-    port: int = 0,
-    sampling_table: Optional[SamplingTable] = None,
-) -> dict[str, Any]:
-    """Professional reclassification (user-approved 2026-08-09; gated
-    2026-08-11): the 2B frontdesk under-judges complex work, so ask the
-    professional to reclassify BEFORE answering — but ONLY when the
-    frontdesk flags medium/high complexity.  The gate restores the fast
-    path for simple requests: the reclass costs a full ~12s professional
-    generation and its KV-cache is NOT reusable by the answering pass
-    (the system prompts diverge at the first token).  The reclassified
-    intent/priority/complexity replace the frontdesk's values and the
-    proxy assigns the reclass-recommended sampling parameters to the
-    answering call.  Best-effort: any failure keeps the frontdesk's
-    classification.  Returns the reclass dict (empty when gated off or
-    failed).
-    """
-    # The gate runs the professional second opinion when the frontdesk
-    # flags medium/high complexity OR the request is a coding task
-    # (intent CODE).  The frontdesk UNDER-JUDGES complex work — its
-    # complexity rating is the unreliable signal — so coding tasks
-    # always reclassify (2026-08-11: a medium-complexity coding task
-    # rated low by the frontdesk skipped the reclass entirely).
-    intent = classification.get("intent", "")
-    if (
-        intent != "CODE"
-        and classification.get("complexity", "low") not in ("medium", "high")
-    ):
-        return {}
-    try:
-        reclass = await reclassify_with_professional(
-            user_text, model_port=port, sampling_table=sampling_table,
-        )
-    except (httpx.HTTPError, OSError, ValueError):
-        return {}
-    if reclass.get("intent"):
-        classification["intent"] = reclass["intent"]
-        classification["priority"] = reclass.get(
-            "priority", classification.get("priority", 2),
-        )
-        classification["complexity"] = reclass.get(
-            "complexity", classification.get("complexity", "low"),
-        )
-        logger.info(
-            "Professional reclassified: intent=%s priority=%s complexity=%s",
-            classification["intent"], classification["priority"],
-            classification["complexity"],
-        )
-    return reclass
-
-
 async def chat_completions(request: Request) -> Response:
     """
     OpenAI-compatible chat completions endpoint.
@@ -1110,8 +1020,8 @@ async def chat_completions(request: Request) -> Response:
 
     1. Parse request body (messages, model, temperature, top_p, max_tokens, tools).
     2. Determine lane from headers (``sk-ide-pass`` → Lane B).
-    3. Lane A: classify with 2B Front Desk → intent, priority, project, is_factual.
-    4. Lane B: bypass frontdesk, intent=CODE, priority=1.
+    3. Lane A: deterministic classification → intent, priority, project, is_factual.
+    4. Lane B: bypass classification, intent=CODE, priority=1.
     5. Semantic cache check for factual queries.
     6. Resolve route (CHAT/TOOL → professional; heavy intents enqueued).
     7. Handle embedded commands (/pause, /resume, /cloud).
@@ -1209,7 +1119,7 @@ async def chat_completions(request: Request) -> Response:
     # ---- Prepare messages (Glass Pipe Rule: NO text alteration) ------------
     processed_messages: list[dict[str, Any]] = list(messages)  # Shallow copy
 
-    # ---- Lane B (IDE passthrough): bypass frontdesk ----------------------
+    # ---- Lane B (IDE passthrough): bypass classification ----------------
     if caller_type == "IDE" or lane_b:
         # Classic IDE clients (aider/cline/vscode) get no tools — they
         # handle text-only model responses.  opencode is different: it is
@@ -1219,7 +1129,7 @@ async def chat_completions(request: Request) -> Response:
         if "opencode" not in request.headers.get("user-agent", "").lower():
             tools = None
         # Messages pass through unchanged
-        logger.info("Lane B (IDE passthrough) — bypassing frontdesk")
+        logger.info("Lane B (IDE passthrough) — bypassing classification")
     elif caller_type == "AGENTIC":
         # ---- AGENTIC: handle tool loops and inject native tools -------------
         # Strip "llama-" prefix if present for domain matching
@@ -1259,10 +1169,10 @@ async def chat_completions(request: Request) -> Response:
             )
             tools = None
 
-    # ---- Build full conversation context for frontdesk classification ------
+    # ---- Build full conversation context for classification ----------------
     # Uses newest-first truncation: the latest user message is ALWAYS
     # fully preserved.  Older messages are dropped first when the
-    # 2000-char budget is exceeded.  This ensures the 2B model sees
+    # 2000-char budget is exceeded.  This ensures the heuristic sees
     # the complete current request with recent context for references.
     MAX_CONTEXT_CHARS = 2000
 
@@ -1375,7 +1285,7 @@ async def chat_completions(request: Request) -> Response:
         await _persist_opencode_sessions(request.app)
         return resp
 
-    # ---- Dream/soul fast-path: bypass frontdesk, route to professional ----
+    # ---- Dream/soul fast-path: skip classification, route to professional ----
     if is_dream:
         logger.info("Dream/soul process detected — routing to professional (priority 3)")
         port = await systemd.get_port("professional")
@@ -1385,14 +1295,13 @@ async def chat_completions(request: Request) -> Response:
             is_cpu_fallback=False,
             hardware_path="hybrid",
             priority=3,
-            intent="ARCHITECT",
+            intent="DREAM",
             project_id="soul",
             is_factual=False,
             is_lane_b=False,
-            bypass_frontdesk=True,
             tools_required=False,
         )
-        # Jump straight to payload building, skipping frontdesk + cache.
+        # Jump straight to payload building, skipping classification + cache.
         # One effective mode for the dream path. A client-named model keeps its
         # own sampling values and the table fills only absent fields; an auto
         # dream request takes the mode's set, as on Lane A and Lane B.
@@ -1417,7 +1326,7 @@ async def chat_completions(request: Request) -> Response:
             job_id = await db.enqueue_job(
                 messages_json=json.dumps(processed_messages),
                 priority=3,
-                intent="ARCHITECT",
+                intent="DREAM",
                 project_id="soul",
                 tools_json=json.dumps(tools) if tools else None,
                 parameters_json=json.dumps(parameters),
@@ -1500,14 +1409,14 @@ async def chat_completions(request: Request) -> Response:
             background=BackgroundTask(chat_stream.aclose),
         )
 
-    # ---- Lane A: classify intent via 2B Front Desk --------------------------
+    # ---- Lane A: classify intent deterministically -------------------------
     # Check if the conversation already has tool calls in progress (from
     # a previous tool-calling interaction in this session).  If so, skip
-    # frontdesk classification entirely and preserve the classified route —
+    # classification entirely and preserve the classified route —
     # reclassifying mid-tool-flow causes wrongful model switches that break
     # the tool execution chain.
     # Check if the LAST message in the conversation is a tool_call or tool
-    # result (mid-tool-flow).  Only skip frontdesk when the model is actively
+    # result (mid-tool-flow).  Only skip classification when the model is actively
     # executing tools — NOT when the user sends a new message after a
     # previous tool-calling interaction.  This prevents "Tell me a joke"
     # from being misclassified as TOOL simply because the conversation
@@ -1529,78 +1438,56 @@ async def chat_completions(request: Request) -> Response:
         "tools_required": False,
     }
 
-    # The professional's reclassification result (populated in the
-    # frontdesk branch below; empty for mid-tool-flow so the parameters
-    # section below never sees an unbound name).
-    reclass: dict[str, Any] = {}
-
     if has_tool_calls:
         # Conversation already has tool calls — preserve the classified
-        # route, don't let frontdesk reclassify and switch models
+        # route, don't let scoring switch models mid-flow
         classification["intent"] = "TOOL"
         classification["tools_required"] = True
         logger.info(
             "Mid-tool-flow detected (%d messages with tool_calls) — "
-            "skipping frontdesk, preserving classified route",
+            "skipping classifier, preserving classified route",
             sum(1 for m in processed_messages
                 if m.get("role") in ("assistant", "tool")
                 and ("tool_calls" in m or m.get("role") == "tool")),
         )
     elif _typed_picture_parts(processed_messages):
-        # Only a typed picture part forces IMAGE: the frontdesk classifier
-        # cannot see a real image part and misroutes it (e.g. to CODE).
+        # Only a typed picture part forces IMAGE: the text classifier
+        # cannot see a real image part and would misroute it (e.g. to CODE).
         # A data:image/ URL mentioned in plain text is text, not a picture
         # request; it keeps its normal task mode and sampling row.
         classification["intent"] = "IMAGE"
         classification["priority"] = 2
         logger.info(
-            "Typed picture part detected — frontdesk bypassed, intent forced to IMAGE",
+            "Typed picture part detected — classifier bypassed, intent forced to IMAGE",
         )
     elif not lane_b and caller_type != "IDE":
-        # Resolve the frontdesk port live from the systemd unit file so
-        # that ``call_llm()`` connects to the correct port.  Falls back
-        # to 0 (hard-coded dict) if systemd resolution fails.
-        frontdesk_port = await systemd.get_port("frontdesk")
-
-        # Extract tool names from the client-provided tools array so the
-        # frontdesk knows what tools are available when deciding
-        # tools_required.  Example: {"type":"function","function":{"name":"web_search"}} → "web_search"
-        available_tool_names = None
-        if tools:
-            available_tool_names = [
-                t.get("function", {}).get("name", "")
-                for t in tools
-                if isinstance(t, dict)
-            ]
-
-        classification = await classify_with_frontdesk(
-            user_text,
-            frontdesk_port=frontdesk_port,
-            available_tool_names=available_tool_names,
+        # Deterministic classification — no network call, file read or
+        # database write. The real classifier is synchronous; an AsyncMock
+        # test double stays awaitable, so await only when needed.
+        cached_coding = bool(session_key in _coding_decision_state(request.app))
+        raw_result = classify_request(
+            processed_messages,
+            has_tools=bool(tools),
+            session_id=session_key,
+            cached_coding=cached_coding,
         )
+        if inspect.isawaitable(raw_result):
+            raw_result = await raw_result
+        classification = dict(raw_result)
         logger.info(
-            "Frontdesk classified: intent=%s priority=%s project=%s factual=%s",
+            "Classifier: intent=%s priority=%s project=%s factual=%s",
             classification.get("intent"),
             classification.get("priority"),
             classification.get("project_name"),
             classification.get("is_factual"),
         )
-
-        systemd_state = getattr(request.app.state, "systemd", None)
-        reclass_port = 0
-        if systemd_state is not None:
-            reclass_port = await systemd_state.get_port("professional")
-        reclass = await _reclassify_gated(
-            classification, user_text, port=reclass_port,
-            sampling_table=state.sampling_table,
-        )
     else:
         classification["intent"] = "CODE"
         classification["priority"] = 1
-        logger.info("Lane B — frontdesk bypassed, intent forced to CODE")
+        logger.info("Lane B — classification bypassed, intent forced to CODE")
 
     # ---- Code keyword heuristic FIRST (dominates tool keywords) ----------
-    # The 2B frontdesk sometimes misses explicit coding requests ("write a
+    # The deterministic classifier sometimes misses explicit coding requests ("write a
     # python script") and classifies them as CHAT, which would skip the
     # coding-decision gate and the code profile.  Force CHAT → CODE when
     # the query carries a strong coding signal.  Over-detection is safe:
@@ -1613,7 +1500,7 @@ async def chat_completions(request: Request) -> Response:
     # win, or the request silently skips the coding gate and the task is
     # never routed to OpenCode.
     if classification.get("intent") == "CHAT":
-        user_lower = user_text.lower()
+        user_lower = strip_runtime_metadata(user_text).lower()
         for kw in CODE_KEYWORDS:
             if kw in user_lower:
                 logger.info(
@@ -1635,8 +1522,8 @@ async def chat_completions(request: Request) -> Response:
                 )
                 classification["intent"] = "CODE"
 
-    # ---- Tool keyword heuristic: safety net for 2B frontdesk limitations ---
-    # If the 2B frontdesk classified as CHAT but the query contains obvious
+    # ---- Tool keyword heuristic: safety net for deterministic classifier limitations ---
+    # If the deterministic classifier classified as CHAT but the query contains obvious
     # tool-triggering keywords (weather, file I/O, web search, exec), force
     # intent to TOOL.  Over-detection is safe because TOOL-routed requests
     # reach a capable model (professional) that handles plain chat too.
@@ -1644,7 +1531,7 @@ async def chat_completions(request: Request) -> Response:
     # tool words ("write a script that checks tomorrow's forecast") is not
     # hijacked into TOOL.
     if classification.get("intent") == "CHAT":
-        user_lower = user_text.lower()
+        user_lower = strip_runtime_metadata(user_text).lower()
         for kw in TOOL_KEYWORDS:
             if kw in user_lower:
                 logger.info(
@@ -1654,8 +1541,8 @@ async def chat_completions(request: Request) -> Response:
                 classification["tools_required"] = True
                 break
 
-    # ---- Scholar keyword heuristic: safety net for 2B frontdesk limits ----
-    # The 2B frontdesk misses deep-research phrasings ("compare transformer
+    # ---- Scholar keyword heuristic: safety net for deterministic classifier limits ----
+    # The deterministic classifier misses deep-research phrasings ("compare transformer
     # architectures BERT vs GPT vs T5" came back CHAT), and SCHOLAR routes
     # to a DIFFERENT model (scholar) — unlike CHAT/TOOL/CODE which all
     # collapse onto professional.  This net is the only guard between a
@@ -1664,7 +1551,7 @@ async def chat_completions(request: Request) -> Response:
     # is intentionally broad: over-detection to scholar is bounded by the
     # comparison/research vocabulary being rare in plain chat.
     if classification.get("intent") == "CHAT":
-        user_lower = user_text.lower()
+        user_lower = strip_runtime_metadata(user_text).lower()
         for kw in SCHOLAR_KEYWORDS:
             if kw in user_lower:
                 logger.info(
@@ -1674,19 +1561,19 @@ async def chat_completions(request: Request) -> Response:
                 break
 
     # ---- Factual keyword heuristic: make the semantic cache useful --------
-    # The 2B frontdesk's is_factual is unreliable (it marked "what is the
+    # The deterministic classifier's is_factual is unreliable (it marked "what is the
     # capital of france" as non-factual), starving the semantic cache.
     # Force it for obvious factual phrasings so repeat factual questions
     # are served from cache without waking the GPU.
     if not classification.get("is_factual"):
-        user_lower = user_text.lower()
+        user_lower = strip_runtime_metadata(user_text).lower()
         for kw in FACTUAL_KEYWORDS:
             if kw in user_lower:
                 classification["is_factual"] = True
                 break
 
-    # ---- Invalid-input interception (frontdesk is_valid + noise guard) ------
-    # The 2B frontdesk's ``is_valid`` signal was computed but never acted
+    # ---- Invalid-input interception (classifier is_valid + noise guard) -----
+    # The deterministic classifier's ``is_valid`` signal was computed but never acted
     # on: complete nonsense still burned the professional model.  Intercept
     # it here.  The deterministic noise guard fires on its own (the 2B's
     # is_valid is inconsistent); the ``is_valid`` signal additionally
@@ -1738,7 +1625,6 @@ async def chat_completions(request: Request) -> Response:
             project_id="general",
             is_factual=False,
             is_lane_b=True,
-            bypass_frontdesk=True,
         )
     else:
         # Lane A: GPU-aware routing.  CHAT/TOOL contention with a
@@ -1750,7 +1636,7 @@ async def chat_completions(request: Request) -> Response:
 
     # ---- Client-named-model override (R19) ---------------------------------
     # When the client picks a specific model (not "auto"), use it directly
-    # instead of the frontdesk-classified one. Lane B / IDE passthrough is
+    # instead of the classifier-classified one. Lane B / IDE passthrough is
     # exempt — it always pins "professional" by design.  intent is preserved
     # so it still feeds classification.
     #
@@ -1891,7 +1777,7 @@ async def chat_completions(request: Request) -> Response:
     # ---- Determine cooling hardware path -----------------------------------
     # Resolve from the cooling module's classification.  This ensures
     # hybrid models (architect, coder, creative, professional, scholar)
-    # write to BOTH CPU and GPU IPC files, CPU-only models (frontdesk)
+    # write to BOTH CPU and GPU IPC files; there are no CPU-only models
     # write only to CPU, and GPU-only models (chatter) write
     # only to GPU.
     from cooling import CoolingStateMachine
@@ -2408,7 +2294,7 @@ async def _event_stream(
                 )
                 # Populate the semantic cache for factual queries so a repeated
                 # question is answered from cache without waking the GPU — the
-                # frontdesk's ``is_factual`` signal finally pays for itself.
+                # classifier's ``is_factual`` signal finally pays for itself.
                 if cache_query and route.is_factual and full_content:
                     try:
                         await db.cache_store(cache_query, "".join(full_content))
@@ -2947,7 +2833,7 @@ async def _apply_coding_decision_gate(
     opencode routing, or the professional decision turn), or ``None`` to
     continue the normal flow.
     """
-    if route.is_lane_b or route.bypass_frontdesk:
+    if route.is_lane_b or route.intent == "DREAM":
         return None  # opencode caller → direct, never prompt
 
     decisions = _coding_decision_state(app)
@@ -2986,7 +2872,7 @@ async def _apply_coding_decision_gate(
     # ---- Fresh coding request: prompt once, then cache the choice ------
     if route.intent == "CODE" and not has_tool_calls:
         # MICRO-INPUT GUARD (2026-08-12): a single-word ping ("test",
-        # "hello") is not a coding task — the frontdesk over-classifies
+        # "hello") is not a coding task — the classifier over-classifies
         # short CODE intents, and the coding machinery (assessment +
         # prompt + recommendation) must not fire for them.  The normal
         # flow answers directly.
@@ -3017,7 +2903,7 @@ async def _apply_coding_decision_gate(
                 assessment_port = 0
                 if systemd is not None:
                     # Use the professional model (the capable local code
-                    # model) for the difficulty judgment — the 2B frontdesk
+                    # model) for the difficulty judgment — the deterministic classifier
                     # under-judges complex multi-file work.
                     assessment_port = await systemd.get_port("professional")
                 assessment = await evaluate_coding_task(
@@ -3235,7 +3121,7 @@ def _build_triage_message(
 
     Example output (R19 client override — client specified the model):
         🔀 Client specified Professional (35B MoE). Routing on port 13103.
-        (frontdesk suggested CHAT, client model wins.)
+        (classifier suggested CHAT, client model wins.)
 
     Parameters
     ----------
@@ -3262,14 +3148,14 @@ def _build_triage_message(
     # R19 client override path: rewrite the message so the "classified
     # as X" line doesn't lie about the destination.  The classifier's
     # intent is preserved as context (in parens) so the user can see
-    # what the frontdesk would have picked.
+    # what the classifier picked.
     if client_named_model:
         parts = [
             f"🔀 Client specified {model_label}.",
             f"Routing on port {route.port}.",
         ]
         if route.intent:
-            parts.append(f"(frontdesk suggested {route.intent}, client model wins.)")
+            parts.append(f"(classifier suggested {route.intent}, client model wins.)")
         return " ".join(parts)
 
     # Standard auto-routed path

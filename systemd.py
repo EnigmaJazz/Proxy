@@ -1,8 +1,8 @@
 """
 systemd.py - Port resolution for Kinver Hub model services.
 
-Resolves the TCP port for a model domain. Front Desk uses the fixed
-``FRONTDESK_PORT``; every other domain resolves to the single PolyStrata
+Resolves the TCP port for a model domain. Every domain — including unknown
+names and the retired ``frontdesk`` name — resolves to the single PolyStrata
 server. The proxy never starts, stops, restarts, swaps, unloads or probes a
 model service: service lifecycle is owned outside the proxy.
 
@@ -20,7 +20,6 @@ from __future__ import annotations
 
 from constants import (
     SYSTEMD_DIR,
-    FRONTDESK_PORT,
     POLYSTRATA_PORT,
     get_logger,
 )
@@ -55,15 +54,15 @@ class SystemdController:
         """
         Resolve the TCP port for a model domain.
 
-        Front Desk uses the fixed ``FRONTDESK_PORT``. Every other domain --
-        including unknown names -- resolves to the single ``POLYSTRATA_PORT``.
-        Results are cached per domain after the first lookup. This method never
-        reads a unit file, manages a service or calls systemctl.
+        Every domain — including unknown names and the retired ``frontdesk``
+        name — resolves to the single ``POLYSTRATA_PORT``. Results are cached
+        per domain after the first lookup. This method never reads a unit
+        file, manages a service or calls systemctl.
 
         Parameters
         ----------
         domain : str
-            Model domain name (e.g. ``"frontdesk"``, ``"professional"``).
+            Model domain name (e.g. ``"professional"``, ``"scholar"``).
 
         Returns
         -------
@@ -76,10 +75,6 @@ class SystemdController:
         if domain in self._port_cache:
             return self._port_cache[domain]
 
-        if domain == "frontdesk":
-            port = FRONTDESK_PORT
-        else:
-            port = POLYSTRATA_PORT
-        self._port_cache[domain] = port
-        logger.debug("Resolved port %d for domain '%s'", port, domain)
-        return port
+        self._port_cache[domain] = POLYSTRATA_PORT
+        logger.debug("Resolved port %d for domain '%s'", POLYSTRATA_PORT, domain)
+        return POLYSTRATA_PORT

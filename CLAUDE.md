@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-An OpenAI-compatible proxy (`POST /v1/chat/completions`, `GET /v1/models`, `GET /health`) that fronts ONE PolyStrata large-model server (`http://127.0.0.1:18600/v1`, model `qwen4-35b-a3b-ud-iq4_xs`) for every large-model task, plus the `llama-frontdesk` CPU unit (port 13100) for classification. Only request parameters vary by task type. The proxy no longer hot-swaps models, starts or stops services, or arms the GPU. It still queues background work in SQLite, manages cooling, and can hand a request to a headless `opencode serve` backend. Python 3.14, FastAPI, uvloop; it listens on `0.0.0.0:13000` (the listen host and port are set in `proxy.py`'s `uvicorn.run` call).
+An OpenAI-compatible proxy (`POST /v1/chat/completions`, `GET /v1/models`, `GET /health`) that fronts ONE PolyStrata large-model server (`http://127.0.0.1:18600/v1`, model `qwen4-35b-a3b-ud-iq4_xs`) for every task. Classification is deterministic and local (`routing.classify_request`): compiled word-boundary rules on the cleaned latest user turn, with fast paths for Dream v2, compaction and scheduled cron. Only request parameters vary by task type. The proxy no longer hot-swaps models, starts or stops services, or arms the GPU. It still queues background work in SQLite, manages cooling, and can hand a request to a headless `opencode serve` backend. Python 3.14, FastAPI, uvloop; it listens on `0.0.0.0:13000` (the listen host and port are set in `proxy.py`'s `uvicorn.run` call).
 
 ## Commands
 
@@ -26,11 +26,11 @@ All Python runs from the repo-local venv. The repo is flat (no package directory
 
 ## Architecture
 
-Request flow: `proxy.py` (FastAPI app, `AppState`, lifespan, background workers) → `routes.py` (`chat_completions` plus slash-style embedded commands like `/pause`, `/resume`, `/cloud`, `/opencode`) → `routing.py` (`resolve_route_for_lane_a`, the frontdesk classifier, `ROUTE_MAP`, `RouteDecision`) → `llm.py` (`open_chat_stream` / `stream_llm` / `call_llm`, status-first upstream open and retries on 409/429/503) → the model service.
+Request flow: `proxy.py` (FastAPI app, `AppState`, lifespan, background workers) → `routes.py` (`chat_completions` plus slash-style embedded commands like `/pause`, `/resume`, `/cloud`, `/opencode`) → `routing.py` (`resolve_route_for_lane_a`, the deterministic `classify_request`, `ROUTE_MAP`, `RouteDecision`) → `llm.py` (`open_chat_stream` / `stream_llm` / `call_llm`, status-first upstream open and retries on 409/429/503) → the model service.
 
 Pieces that span several files:
 
-- **Lifespan and shared state.** `proxy.py` builds `AppState` and wires `Database`, `SystemdController`, `CoolingStateMachine`, the hardware monitor and the hand-edited sampling table (`SamplingTable`). It also starts `queue_worker` and `zram_keepalive_worker`; it no longer starts `_cleanup_idle_heavy`. Per-request state belongs on the request and shared state on `app.state.*`. The module-level globals that exist are the documented carve-outs in `AGENTS.md`.
+- **Lifespan and shared state.** `proxy.py` builds `AppState` and wires `Database`, `SystemdController`, `CoolingStateMachine`, the hardware monitor and the hand-edited sampling table (`SamplingTable`). It also starts `queue_worker`; the retired ZRAM keepalive and idle-cleanup workers are gone. Per-request state belongs on the request and shared state on `app.state.*`. The module-level globals that exist are the documented carve-outs in `AGENTS.md`.
 - **Model routing.** `systemd.py` only resolves ports (`get_port`); it has no service lifecycle. `hardware.py` keeps sensors, metrics, thermal shutdown and notifications. `cooling.py` writes CPU/GPU IPC files for the fans. There is no prompt priming.
 - **Model profiles.** `profile_loader.py` loads the hand-edited sampling table from `config/model_profiles.yaml`. There is no generator and no drift hook.
 - **PolyStrata unit.** `polystrata.service` is the systemd unit template for the large-model server; it is not installed or enabled by code.

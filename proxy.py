@@ -18,7 +18,7 @@ Glass Pipe Rule:
     system prompts or user messages sent by external frontends.
     Prompting is strictly the responsibility of the client software.
     The proxy may only generate prompts for its own internal routing
-    tasks (frontdesk classification).
+    tasks (deterministic classification).
 
 Usage::
 
@@ -261,9 +261,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Queue worker (processes enqueued jobs from the database)
     queue_task = asyncio.create_task(queue_worker(state))
 
-    # ZRAM keepalive (pings Front Desk only to prevent Linux swap-out)
-    zram_task = asyncio.create_task(zram_keepalive_worker(state))
-
     # ---- 7. Restore pending jobs from database -----------------------------
     await _restore_pending_jobs(state)
 
@@ -275,7 +272,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("Shutting down Kinver Hybrid API Gateway...")
 
         # Cancel background tasks
-        for task in (thermal_task, queue_task, zram_task):
+        for task in (thermal_task, queue_task):
             task.cancel()
             try:
                 await task
@@ -436,49 +433,6 @@ async def queue_worker(state: AppState) -> None:
 
         finally:
             state.active_priority = 3  # IDLE
-
-
-# ---------------------------------------------------------------------------
-# ZRAM keepalive worker — pings Front Desk to prevent swap-out
-# ---------------------------------------------------------------------------
-
-async def zram_keepalive_worker(state: AppState) -> None:
-    """
-    Periodically pings the Front Desk CPU-resident model to prevent
-    Linux from swapping it out of RAM to ZRAM. PolyStrata is not pinged.
-
-    Runs every 240 seconds (4 minutes).
-    """
-    core_domains = ["frontdesk"]
-    systemd = state.systemd
-
-    if systemd is None:
-        logger.warning("ZRAM keepalive: no SystemdController available")
-        return
-
-    logger.info("ZRAM keepalive worker started (domains=%s)", core_domains)
-
-    while True:
-        await asyncio.sleep(240)  # 4 minutes
-        async with httpx.AsyncClient() as client:
-            for domain in core_domains:
-                try:
-                    # Use the completions endpoint with a minimal no-op prompt
-                    # to trigger a cache access, keeping pages warm in RAM
-                    port = await systemd.get_port(domain)
-                    await client.post(
-                        f"http://127.0.0.1:{port}/completion",
-                        json={
-                            "prompt": "[SYSTEM_KEEPALIVE]",
-                            "max_tokens": 0,
-                            "cache_prompt": False,
-                            "thinking_budget_tokens": 0,
-                        },
-                        timeout=2.0,
-                    )
-                    logger.debug("ZRAM keepalive pinged %s on port %d", domain, port)
-                except (httpx.HTTPError, OSError, ValueError):
-                    logger.debug("ZRAM keepalive ping failed for %s (non-critical)", domain)
 
 
 # ---------------------------------------------------------------------------

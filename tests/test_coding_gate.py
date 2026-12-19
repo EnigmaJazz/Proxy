@@ -138,16 +138,25 @@ class TestParsers:
         assert _is_deterministic_noise("[user]: asdfghjkl12345!!!@@@") is True
         assert _is_deterministic_noise("[user]: 12345!!") is True
         # Empty input is NOT noise — background/status requests have empty
-        # user_text (frontdesk failure path) and must not be intercepted.
+        # user_text (classifier failure path) and must not be intercepted.
         assert _is_deterministic_noise("") is False
         assert _is_deterministic_noise("[user]:") is False
         # Pure-alpha keyboard mash is now deterministic noise too.
         assert _is_deterministic_noise("[user]: asdfghjkl") is True
         assert _is_deterministic_noise("[user]: qwertyuiop") is True
+        assert _is_deterministic_noise("[user]: asdfghjkl qwerty zxcvbn") is True
         # Pure short alpha tokens are NOT deterministic noise — the
-        # frontdesk's is_valid decides those.
+        # classifier's is_valid decides those.
         assert _is_deterministic_noise("[user]: help") is False
         assert _is_deterministic_noise("[user]: what is the capital of france") is False
+
+    def test_noise_check_is_unicode_and_short_reply_safe(self) -> None:
+        """Non-Latin text and short valid replies must never be rejected."""
+        for text in (
+            "你好，世界", "Привет, как дела?", "مرحبا بالعالم",
+            "[user]: Yes", "[user]: Thanks", "[user]: OK", "[user]: help",
+        ):
+            assert _is_deterministic_noise(text) is False, text
 
     def test_find_question_index(self) -> None:
         msgs = [
@@ -201,7 +210,7 @@ class TestCodingDecisionGate:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ):
             response = await gate_client.post(
@@ -237,7 +246,7 @@ class TestCodingDecisionGate:
             yield ("text", "BRIDGE_ANSWER")
 
         with patch(
-            "routes.classify_with_frontdesk",
+            "routes.classify_request",
             new=AsyncMock(return_value=_classification()),
         ), patch("routes.opencode_chat_stream_resilient", new=_fake_stream):
             response = await gate_client.post(
@@ -264,7 +273,7 @@ class TestCodingDecisionGate:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ):
             response = await gate_client.post(
@@ -297,7 +306,7 @@ class TestCodingDecisionGate:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ), \
              patch(
@@ -339,7 +348,7 @@ class TestCodingDecisionGate:
             yield ("text", "CACHED_ANSWER")
 
         with patch(
-            "routes.classify_with_frontdesk",
+            "routes.classify_request",
             new=AsyncMock(return_value=_classification()),
         ), patch("routes.opencode_chat_stream_resilient", new=_fake_stream):
             response = await gate_client.post(
@@ -380,7 +389,7 @@ class TestCodingDecisionGate:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT")),
              ):
             response = await gate_client.post(
@@ -404,7 +413,7 @@ class TestCodingDecisionGate:
         (Reply `opencode` or `local`.) is unchanged.
         """
         with patch(
-            "routes.classify_with_frontdesk",
+            "routes.classify_request",
             new=AsyncMock(return_value=_classification()),
         ), patch(
             "routes.evaluate_coding_task",
@@ -444,7 +453,7 @@ class TestCodingDecisionGate:
             AsyncMock(side_effect=httpx.ConnectError("connection refused")),
         ):
             with patch(
-                "routes.classify_with_frontdesk",
+                "routes.classify_request",
                 new=AsyncMock(return_value=_classification()),
             ), patch("routes.evaluate_coding_task", new=evaluator):
                 response = await gate_client.post(
@@ -469,7 +478,7 @@ class TestCodingDecisionGate:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT")),
              ), \
              patch(
@@ -509,7 +518,7 @@ class TestCodingDecisionGate:
 
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CODE")),
              ), \
              patch("routes.opencode_chat_stream_resilient", new=_fake_bridge):
@@ -535,18 +544,18 @@ class TestCodingDecisionGate:
 
 
 # ---------------------------------------------------------------------------
-# Code-keyword heuristic (frontdesk says CHAT, keyword forces CODE)
+# Code-keyword heuristic (classifier says CHAT, keyword forces CODE)
 # ---------------------------------------------------------------------------
 
 
 class TestCodeKeywordHeuristic:
     @pytest.mark.asyncio
     async def test_python_script_request_prompts_as_code(self, gate_client) -> None:
-        """A coding request the 2B frontdesk labels CHAT must still reach
+        """A coding request the deterministic classifier labels CHAT must still reach
         the coding-decision gate (the reported OpenWebUI bug).
         """
         with patch(
-            "routes.classify_with_frontdesk",
+            "routes.classify_request",
             new=AsyncMock(return_value=_classification("CHAT")),
         ):
             response = await gate_client.post(
@@ -572,7 +581,7 @@ class TestCodeKeywordHeuristic:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT")),
              ):
             response = await gate_client.post(
@@ -603,7 +612,7 @@ class TestCodeKeywordHeuristic:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT")),
              ):
             response = await gate_client.post(
@@ -634,7 +643,7 @@ class TestInvalidInputInterception:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification(is_valid=False)),
              ):
             response = await gate_client.post(
@@ -654,7 +663,7 @@ class TestInvalidInputInterception:
         assert capture.payload is None
 
     @pytest.mark.asyncio
-    async def test_deterministic_noise_intercepts_even_when_frontdesk_says_valid(
+    async def test_deterministic_noise_intercepts_even_when_classifier_says_valid(
         self, gate_client
     ) -> None:
         """The 2B's is_valid is inconsistent; the deterministic noise guard
@@ -663,7 +672,7 @@ class TestInvalidInputInterception:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT", is_valid=True)),
              ):
             response = await gate_client.post(
@@ -688,7 +697,7 @@ class TestInvalidInputInterception:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT", is_valid=False)),
              ):
             response = await gate_client.post(
@@ -714,7 +723,7 @@ class TestInvalidInputInterception:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("TOOL")),
              ):
             response = await gate_client.post(
@@ -759,7 +768,7 @@ class TestFactualKeywordHeuristic:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT")),
              ):
             response = await gate_client.post(
@@ -949,7 +958,7 @@ class TestEmbeddedCommandFalsePositive:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT")),
              ):
             response = await gate_client.post(
@@ -1034,7 +1043,7 @@ class TestEmbeddedOpencodeCommand:
     ) -> None:
         """A REAL leading ``/opencode <task>`` command routes to the bridge.
 
-        The model-invocation paths (``stream_llm``, the frontdesk classifier
+        The model-invocation paths (``stream_llm``, the classifier
         and the coding assessment) are stubbed so this test does not depend on
         the leading-command check running before classification: a future
         reorder must not silently turn it into a real model/network call.
@@ -1050,7 +1059,7 @@ class TestEmbeddedOpencodeCommand:
 
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CODE")),
              ), \
              patch(
@@ -1098,7 +1107,7 @@ class TestCachedDecisionFollowUp:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT")),
              ):
             # Same conversation: the ORIGINAL first user message is in the
@@ -1156,7 +1165,7 @@ class TestPinnedContinuationVsGate:
             return
 
         monkeypatch.setattr("routes.opencode_chat_stream_resilient", _fake_stream)
-        with patch("routes.classify_with_frontdesk",
+        with patch("routes.classify_request",
                    new=AsyncMock(return_value=_classification("CODE"))):
             response = await gate_client.post(
                 "/v1/chat/completions",
@@ -1222,7 +1231,7 @@ class TestPinnedPermissionResume:
         monkeypatch.setattr("routes.opencode_chat_stream_resilient", _fake_stream)
 
         with patch(
-            "routes.classify_with_frontdesk",
+            "routes.classify_request",
             new=AsyncMock(return_value=_classification("CODE")),
         ):
             response = await gate_client.post(
@@ -1256,7 +1265,7 @@ class TestPinnedPermissionResume:
 class TestKeywordHeuristicsTightened:
     """Regression (2026-08-07): golden-set gaps closed by the keyword nets.
 
-    The 2B frontdesk misses several phrasings; the deterministic nets must
+    The deterministic classifier misses several phrasings; the deterministic nets must
     catch them so the request reaches the right specialist model / the
     coding gate.
     """
@@ -1275,7 +1284,7 @@ class TestKeywordHeuristicsTightened:
         assert any(kw in request_text.lower() for kw in CODE_KEYWORDS)
 
         with patch(
-            "routes.classify_with_frontdesk",
+            "routes.classify_request",
             new=AsyncMock(return_value=_classification("CHAT")),
         ):
             response = await gate_client.post(
@@ -1294,7 +1303,7 @@ class TestKeywordHeuristicsTightened:
 
     @pytest.mark.asyncio
     async def test_scholar_comparison_routes_scholar(self, gate_client) -> None:
-        """A deep-research comparison the 2B frontdesk labels CHAT must be
+        """A deep-research comparison the deterministic classifier labels CHAT must be
         rescued to SCHOLAR (a different model — the only real specialist
         miss in the golden set)."""
         from constants import SCHOLAR_KEYWORDS
@@ -1303,7 +1312,7 @@ class TestKeywordHeuristicsTightened:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT")),
              ):
             response = await gate_client.post(
@@ -1342,7 +1351,7 @@ class TestLowDifficultyNoPrompt:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CODE")),
              ), \
              patch(
@@ -1395,7 +1404,7 @@ class TestLowDifficultyNoPrompt:
 
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CODE")),
              ), \
              patch(
@@ -1429,14 +1438,14 @@ class TestLowDifficultyNoPrompt:
 
 class TestMicroInputGuard:
     """A single-word ping ("test") must never trigger the coding gate —
-    the frontdesk over-classifies short CODE intents and the assessment +
+    the classifier over-classifies short CODE intents and the assessment +
     prompt + recommendation machinery must not fire for them."""
 
     async def _send(self, gate_client, content: str) -> str:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CODE")),
              ), \
              patch(

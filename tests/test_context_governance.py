@@ -451,7 +451,7 @@ class TestEndpointGovernance:
         headers = {"Authorization": "Bearer agent-key", **(extra_headers or {})}
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ):
             response = await client.post(
@@ -600,13 +600,11 @@ class TestRuntimeWindowMatchesLiveUnit:
             "ExecStart={ path=/x ; argv[]=/x -c 4096 ; ignore_errors=no }",
         ) == ["/x", "-c", "4096"]
 
-    def test_windows_match_the_polystrata_and_frontdesk_budgets(self) -> None:
-        """PolyStrata owns 65,536 for all large keys; Front Desk keeps 12,288."""
+    def test_windows_match_the_single_polystrata_budget(self) -> None:
+        """Every model key shares the one 131,072-token runtime window."""
         from constants import RUNTIME_CONTEXT_WINDOWS
 
-        assert RUNTIME_CONTEXT_WINDOWS["frontdesk"] == 12_288
+        assert "frontdesk" not in RUNTIME_CONTEXT_WINDOWS
         assert RUNTIME_CONTEXT_WINDOWS["professional"] == 131_072
         for key, window in RUNTIME_CONTEXT_WINDOWS.items():
-            if key == "frontdesk":
-                continue
             assert window == 131_072, f"{key} must use the one PolyStrata window"

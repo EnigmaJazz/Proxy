@@ -66,7 +66,7 @@ class TestEvaluateCodingTask:
     @pytest.mark.asyncio
     async def test_strips_fences_and_trailing_junk(self) -> None:
         """Markdown fences and concatenated trailing garbage are tolerated
-        (mirrors classify_with_frontdesk's raw_decode handling)."""
+        (mirrors classify_request's raw_decode handling)."""
         with patch(
             "llm.call_llm",
             new=AsyncMock(return_value=_reply(
@@ -122,7 +122,7 @@ class TestEvaluateCodingTask:
 
     @pytest.mark.asyncio
     async def test_complexity_signal_escalates_local_to_opencode(self) -> None:
-        """The 2B frontdesk under-judges multi-file work as local; a strong
+        """The deterministic classifier under-judges multi-file work as local; a strong
         complexity signal in the task text must escalate to opencode."""
         with patch(
             "llm.call_llm",

@@ -274,7 +274,7 @@ class TestProxyMessagesAsContent:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ):
             response = await r1_client.post(
@@ -381,7 +381,7 @@ class TestProxyMessagesAsContent:
         capture = _ToolCallCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification(intent="TOOL", tools_required=True)),
              ):
             response = await r1_client.post(
@@ -465,7 +465,7 @@ class TestToolCallThinkingDefault:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ):
             response = await r1_client.post(
@@ -502,7 +502,7 @@ class TestToolCallThinkingDefault:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification(
                      "CODE", tools_required=False,
                  )),
@@ -540,7 +540,7 @@ class TestToolCallThinkingDefault:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ):
             response = await r1_client.post(
@@ -580,7 +580,7 @@ class TestToolCallThinkingDefault:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ):
             response = await r1_client.post(
@@ -619,7 +619,7 @@ class TestToolCallThinkingDefault:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification(
                      "CODE", tools_required=False,
                  )),
@@ -649,7 +649,7 @@ class TestToolCallThinkingDefault:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification(
                      "CODE", tools_required=True,
                  )),
@@ -679,7 +679,7 @@ class TestToolCallThinkingDefault:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification("CHAT")),
              ):
             response = await r1_client.post(
@@ -707,7 +707,7 @@ class TestToolCallThinkingDefault:
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ):
             response = await r1_client.post(
@@ -741,7 +741,7 @@ class TestToolCallThinkingDefault:
         capture_1 = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture_1)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification(
                      "CODE", tools_required=False,
                  )),
@@ -766,7 +766,7 @@ class TestToolCallThinkingDefault:
         capture_2 = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture_2)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification(
                      "TOOL", tools_required=True,
                  )),

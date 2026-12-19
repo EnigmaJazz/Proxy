@@ -163,23 +163,23 @@ class _RecordingAsyncClient:
 
 
 class _PortSystemd:
-    """Port lookup only: Front Desk at 13100, PolyStrata at 18600."""
+    """Port lookup only: every domain resolves to PolyStrata at 18600."""
 
     async def get_port(self, domain: str) -> int:
-        return {"frontdesk": 13100, "chatter": 18600}[domain]
+        return 18600
 
 
 @pytest_asyncio.fixture
 async def spy_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[tuple[Any, _SpySystemd]]:
-    """App client with a systemd spy; no lifespan, no socket, no frontdesk."""
+    """App client with a systemd spy; no lifespan, no socket, no classifier I/O."""
     monkeypatch.setattr(
         "routes._apply_coding_decision_gate",
         AsyncMock(return_value=None),
     )
     monkeypatch.setattr(
-        "routes.classify_with_frontdesk",
+        "routes.classify_request",
         AsyncMock(return_value=_classification()),
     )
 
@@ -483,30 +483,3 @@ def test_real_systemd_controller_exposes_no_service_management(name: str) -> Non
     assert not hasattr(ctrl, name), name
 
 
-@pytest.mark.asyncio
-async def test_zram_keepalive_pings_only_front_desk(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One keep-alive round posts only to Front Desk; PolyStrata stays
-    untouched.  Sleep stops the loop after one round — no 240 s wait."""
-    recorder = _RecordingAsyncClient()
-    monkeypatch.setattr(proxy.httpx, "AsyncClient", lambda: recorder)
-
-    sleeps = 0
-
-    async def _one_round(seconds: float) -> None:
-        nonlocal sleeps
-        sleeps += 1
-        if sleeps > 1:
-            raise asyncio.CancelledError()
-
-    monkeypatch.setattr(proxy.asyncio, "sleep", _one_round)
-
-    state = proxy.AppState()
-    state.systemd = _PortSystemd()  # type: ignore[assignment]
-
-    with pytest.raises(asyncio.CancelledError):
-        await proxy.zram_keepalive_worker(state)
-
-    assert recorder.posts == ["http://127.0.0.1:13100/completion"]
-    assert not any("18600" in url for url in recorder.posts)

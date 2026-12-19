@@ -7,9 +7,7 @@
 #
 # model_keys MUST match the proxy's ROUTE_MAP in routing.py:
 #   CHAT→chatter, TOOL→professional, CODE→professional, SCHOLAR→scholar,
-#   CREATIVE→creative, ARCHITECT→architect
-#   (frontdesk is a CPU agent role, not in ROUTE_MAP but still needs
-#    an entry for R17 profile resolution)
+#   CREATIVE→creative, ARCHITECT→architect, DREAM→professional
 models:
   architect:
     path: <KINVER_HOME>/models/Architect.gguf
@@ -23,5 +21,3 @@ models:
     path: <KINVER_HOME>/models/Scholar.gguf
   chatter:
     path: <KINVER_HOME>/models/Lifeboat.gguf
-  frontdesk:
-    path: <KINVER_HOME>/models/Front-Desk.gguf

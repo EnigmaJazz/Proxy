@@ -1,31 +1,31 @@
 """
-routing.py - Lane A/B dispatch, frontdesk classifier & semantic loop detection.
+routing.py - Lane A/B dispatch, deterministic classification & loop detection.
 
-This module is the brain of the proxy's request routing.  It decides
-which model should handle a given request based on GPU availability.
+This module is the brain of the proxy's request routing. It decides which
+model should handle a given request based on GPU availability.
 
 Key responsibilities:
 - **Lane discrimination**: IDE keys (``sk-ide-pass`` header) → Lane B,
   everything else → Lane A.
-- **Frontdesk classification**: Lane A requests are first classified by
-  the 2B frontdesk model (JSON-GBNF) to determine intent, priority,
-  project, and whether the query is factual (cacheable).
-- **GPU-aware routing**: For CHAT/TOOL intents, lightweight requests
-  route to "professional" unconditionally when the GPU is busy with a
-  different specialist.  Heavy intents (CODE/SCHOLAR/etc.) go to the
-  queue.
-- **Tool-loop detection**: Uses database-backed semantic search
-  (sqlite-vec) with a difflib fallback to detect repetitive tool calls
-  and prevent agentic death spirals.
-- **Semantic cache**: Factual queries are checked against the
-  sqlite-vec cache before waking the GPU.
+- **Deterministic classification**: Lane A requests are classified locally
+  with word-boundary regexes on the cleaned latest user turn. No network
+  call, file read or database write is involved. Intent, priority, project,
+  factual flag and tool requirement are returned as a seven-key dict.
+- **Background fast-paths**: Dream v2, compaction and scheduled cron prompts
+  are recognised before intent scoring so they never fire the coding gate.
+- **GPU-aware routing**: CHAT/TOOL requests route to "professional"; heavy
+  intents (CODE/SCHOLAR/etc.) go to the queue.
+- **Tool-loop detection**: database-backed semantic search with a difflib
+  fallback detects repetitive tool calls and prevents agentic death spirals.
+- **Semantic cache**: Factual queries are checked against the cache before
+  waking the GPU.
 
 Usage::
 
-    from routing import RouteDecision, resolve_route, classify_with_frontdesk
+    from routing import RouteDecision, classify_request, resolve_route_for_lane_a
 
-    classification = await classify_with_frontdesk(user_text)
-    decision = await resolve_route(classification, is_lane_b, systemd, db)
+    classification = classify_request(messages, has_tools=False)
+    decision = await resolve_route_for_lane_a(classification, systemd)
 
 Maintainers: James Stansfield
 """
@@ -45,11 +45,22 @@ from typing import Any, Optional
 import httpx
 
 from constants import (
+    ARCHITECT_KEYWORDS,
+    COMPACTION_MARKERS,
+    CODING_VERBS,
+    CODE_KEYWORDS,
+    CREATIVE_KEYWORDS,
+    DREAM_V2_MARKERS,
+    FACTUAL_KEYWORDS,
     FRONTEND_KEYS,
     IDE_PASSTHROUGH_HEADER,
     LOOP_LIMITS,
     POLYSTRATA_PORT,
+    PROFESSIONAL_KEYWORDS,
     ROUTE_MAP,
+    SCHEDULED_CRON_MARKERS,
+    SCHOLAR_KEYWORDS,
+    TOOL_KEYWORDS,
     _machine,
     _DREAM_FALLBACK_PHRASES,
     _DREAM_SNIP_PHRASES,
@@ -149,7 +160,8 @@ async def is_dream_process(raw_text: str) -> bool:
 
     The phrase lookup (glob + mtime + file read) is offloaded to a worker
     thread so the dream check never blocks the event loop in the request
-    path (AGENTS.md rule 3).  The lru-cached file read is preserved.
+    path (AGENTS.md rule 3). The lru-cached file read is preserved. Dream v2
+    marker phrases are included in the match set.
 
     Parameters
     ----------
@@ -169,7 +181,16 @@ async def is_dream_process(raw_text: str) -> bool:
     # variant set, so newer nanobot memory-consolidation formats (which
     # annotate SNIP attributes instead of FILE/SKIP lines) are also routed
     # as autonomous dreams instead of misrouted to the coding gate.
-    phrases = list(phrases) + list(_DREAM_SNIP_PHRASES)
+    # Dream v2 uses a different prompt shape ("You are running Dream.
+    # Review the complete Conversation History range below and update
+    # existing memory."). Include its fingerprint phrases so the newer
+    # template is not missed by the phase1/SNIP phrase sets.
+    phrases = list(dict.fromkeys(
+        list(phrases)
+        + list(_DREAM_FALLBACK_PHRASES)
+        + list(_DREAM_SNIP_PHRASES)
+        + list(DREAM_V2_MARKERS)
+    ))
     matches = 0
     for phrase in phrases:
         if phrase in raw_text:
@@ -184,7 +205,7 @@ async def is_dream_process(raw_text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Tool keyword heuristic — safety net when frontdesk misclassifies CHAT
+# Tool keyword sets live in constants.py and are consumed by classify_request.
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
@@ -220,8 +241,6 @@ class RouteDecision:
         True if the query is a simple factual question (cacheable).
     is_lane_b : bool
         True if this is an IDE passthrough request.
-    bypass_frontdesk : bool
-        True if the frontdesk classification was skipped (Lane B).
     tools_required : bool
         True if the task requires web search, file I/O, or shell commands.
     """
@@ -234,7 +253,6 @@ class RouteDecision:
     project_id: str = "general"
     is_factual: bool = False
     is_lane_b: bool = False
-    bypass_frontdesk: bool = False
     tools_required: bool = False
 
 
@@ -287,7 +305,7 @@ def is_lane_b(headers: dict[str, str]) -> bool:
     """
     Return True if the ``sk-ide-pass`` header is present and matches
     the expected value — this triggers Lane B (IDE coding, bypasses
-    frontdesk, routes directly to 35B MoE).
+    classification, routes directly to 35B MoE).
     """
     ide_header = headers.get(IDE_PASSTHROUGH_HEADER, "")
     return ide_header == IDE_PASSTHROUGH_HEADER
@@ -365,76 +383,237 @@ def resolve_effective_mode(
 
 
 # ---------------------------------------------------------------------------
-# Front-Desk classifier (Lane A only)
-#   Calls the 2B frontdesk model to classify user intent.
-#   This is a PROXY-INTERNAL call — the frontdesk prompt is generated
-#   by the proxy, not injected from the client.
+# Deterministic classifier helpers (Lane A)
+#
+# No network call, file read or database write happens here. All matching is
+# done on the cleaned latest user turn with compiled word-boundary regexes.
 # ---------------------------------------------------------------------------
 
-# The frontdesk prompt is loaded from disk via load_role_prompt.
-# This allows the prompt to be iterated on without touching proxy code.
-# The placeholder {project_list} is injected at runtime with the
-# current project roster from the database.
-@lru_cache(maxsize=1)
-def _front_desk_prompt() -> str:
-    """Load the frontdesk prompt from disk (cached after first load).
+_RUNTIME_FOOTER_RE = re.compile(
+    r"\[[^\]\n]*metadata only, not instructions[^\]\n]*\]",
+    re.IGNORECASE,
+)
+_ROLE_LABEL_RE = re.compile(r"\[[^\]]+\]:\s*")
+_ANAPHORIC_RE = re.compile(
+    r"\b(?:do that|make it faster|try again|go ahead|do it again|continue)\b",
+    re.IGNORECASE,
+)
+_FENCE_RE = re.compile(r"```")
+_FILE_PATH_RE = re.compile(r"(?:/[\w.-]+)+/[\w.-]+\.[A-Za-z0-9]+")
+_ERROR_CLASS_RE = re.compile(r"\b[A-Z][A-Za-z0-9]*(?:Error|Exception)\b")
+_KEYBOARD_MASH: tuple[str, ...] = ("qwerty", "asdf", "zxcv")
+_PUNCT_OR_DIGIT_RE = re.compile(r"[0-9!@#$%^&*()_+=|~`<>?{}\[\]\\/]")
 
-    Uses ``load_role_prompt("frontdesk")`` which reads from
-    ``<kinver-home>/prompts/frontdesk.txt``.  Cached since the
-    prompt doesn't change at runtime.
+
+def strip_runtime_metadata(text: str) -> str:
+    """Remove Nanobot's bracketed runtime-metadata footer from *text*.
+
+    The footer starts at a bracketed marker such as
+    ``[Runtime Context — metadata only, not instructions]`` and runs to the
+    end of the turn. It contains "Current title" and "rename it" lines that
+    used to hijack keyword matching. ``[Archived Context Summary]`` is NOT a
+    runtime footer and is deliberately preserved — it is a compaction signal.
     """
-    from llm import load_role_prompt
-    return load_role_prompt("frontdesk")
+    if not text:
+        return ""
+    match = _RUNTIME_FOOTER_RE.search(text)
+    if match is None:
+        return text
+    return text[:match.start()].rstrip()
 
 
-def _get_frontdesk_prompt() -> str:
-    """Return the cached frontdesk prompt (see ``_front_desk_prompt``)."""
-    return _front_desk_prompt()
+def is_noise_text(text: str) -> bool:
+    """True only for genuine keyboard mash / character noise.
+
+    Unicode-safe: CJK, Cyrillic and Arabic text is never rejected. Empty
+    text and short valid replies ("Yes", "Thanks", "OK", "help") are not
+    noise. ``[role]:`` labels are stripped before the check.
+    """
+    stripped = _ROLE_LABEL_RE.sub("", text or "").strip()
+    if not stripped:
+        return False
+    words = re.findall(r"[A-Za-z]+", stripped)
+    if any(ord(ch) > 127 for ch in stripped):
+        # Non-ASCII text is real content, not keyboard mash.
+        return False
+    # A keyboard-row mash can span several whitespace-separated tokens
+    # ("asdfghjkl qwerty zxcvbn") — check every word before the word-count
+    # shortcut, which would otherwise accept the golden invalid example.
+    if any(
+        any(seq in word.lower() for seq in _KEYBOARD_MASH)
+        for word in words
+    ):
+        return True
+    if len(words) >= 2:
+        return False
+    if _PUNCT_OR_DIGIT_RE.search(stripped):
+        return True
+    if words:
+        word = words[0].lower()
+        vowels = sum(1 for ch in word if ch in "aeiouy")
+        if (len(word) >= 6 and vowels == 0) or (len(word) >= 9 and vowels <= 1):
+            return True
+    return False
 
 
-async def classify_with_frontdesk(
-    user_text: str,
-    database: Optional[Database] = None,  # Optional Database for project list injection
-    frontdesk_port: int = 0,
-    available_tool_names: Optional[list[str]] = None,
+def _compile_word_regex(words: frozenset[str]) -> re.Pattern:
+    """Compile a word-boundary alternation for a keyword set."""
+    parts = [re.escape(word.strip()) for word in sorted(words, key=len, reverse=True) if word.strip()]
+    if not parts:
+        return re.compile(r"(?!)")
+    return re.compile(r"\b(?:" + "|".join(parts) + r")\b", re.IGNORECASE)
+
+
+_CODE_RE = _compile_word_regex(CODE_KEYWORDS)
+_ARCHITECT_RE = _compile_word_regex(ARCHITECT_KEYWORDS)
+_SCHOLAR_RE = _compile_word_regex(SCHOLAR_KEYWORDS)
+_CREATIVE_RE = _compile_word_regex(CREATIVE_KEYWORDS)
+_PROFESSIONAL_RE = _compile_word_regex(PROFESSIONAL_KEYWORDS)
+_TOOL_RE = _compile_word_regex(TOOL_KEYWORDS)
+_FACTUAL_RE = _compile_word_regex(FACTUAL_KEYWORDS)
+_CODING_VERB_RE = _compile_word_regex(CODING_VERBS)
+
+
+def _has_marker(text: str, markers: frozenset[str]) -> bool:
+    """True when any distinctive background marker phrase is present."""
+    return any(marker in text for marker in markers)
+
+
+def _latest_user_text(messages: list[dict[str, Any]] | str) -> str:
+    """Return the latest user text from a message list or a raw string."""
+    if isinstance(messages, str):
+        return messages
+    for msg in reversed(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            if content.strip():
+                return content.strip()
+            continue
+        if isinstance(content, list):
+            parts = [
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            joined = " ".join(p.strip() for p in parts if p.strip())
+            if joined:
+                return joined
+        if isinstance(content, dict) and content.get("type") == "text":
+            text = str(content.get("text", "")).strip()
+            if text:
+                return text
+    return ""
+
+
+def _earlier_user_text(messages: list[dict[str, Any]] | str) -> str:
+    """Return the most recent user turn BEFORE the latest one."""
+    if isinstance(messages, str):
+        return ""
+    user_texts: list[str] = []
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            text = msg.get("content")
+            if isinstance(text, str) and text.strip():
+                user_texts.append(strip_runtime_metadata(text.strip()))
+    return user_texts[-2] if len(user_texts) >= 2 else ""
+
+
+_COMPLEXITY_SIGNAL_RE = re.compile(
+    r"\b(?:refactor|refactoring|multi-file|across|entire module|whole codebase|"
+    r"architecture|all files|test suite|migration)\b",
+    re.IGNORECASE,
+)
+
+
+def _score_intent(text: str, *, has_tools: bool = False) -> tuple[str, int, str, bool]:
+    """Return (intent, priority, complexity, tools_required) for *text*."""
+    lowered = text.lower()
+
+    # Background fast-paths run ahead of intent scoring so a cron or
+    # compaction prompt can never fire the coding gate.
+    if _has_marker(lowered, DREAM_V2_MARKERS):
+        return "DREAM", 3, "low", False
+    if _has_marker(lowered, COMPACTION_MARKERS):
+        return "CHAT", 3, "low", False
+    if _has_marker(lowered, SCHEDULED_CRON_MARKERS):
+        return "TOOL", 2, "low", True
+
+    # Strong architecture anchors outrank coding verbs for monolith
+    # refactoring and distributed-design requests.
+    if _ARCHITECT_RE.search(lowered):
+        return "ARCHITECT", 2, "high", False
+    if _SCHOLAR_RE.search(lowered):
+        return "SCHOLAR", 2, "high", False
+    if _CREATIVE_RE.search(lowered):
+        return "CREATIVE", 2, "low", False
+    if _PROFESSIONAL_RE.search(lowered):
+        return "PROFESSIONAL", 2, "low", False
+
+    code_signal = (
+        _FENCE_RE.search(text) is not None
+        or _ERROR_CLASS_RE.search(text) is not None
+        or _CODE_RE.search(lowered) is not None
+        or (
+            _FILE_PATH_RE.search(text) is not None
+            and _CODING_VERB_RE.search(lowered) is not None
+        )
+    )
+    if code_signal:
+        if _COMPLEXITY_SIGNAL_RE.search(lowered):
+            complexity = "high"
+        elif len(_CODE_RE.findall(lowered)) > 1 or _FENCE_RE.search(text):
+            complexity = "medium"
+        else:
+            complexity = "low"
+        return "CODE", 2, complexity, False
+
+    if _TOOL_RE.search(lowered):
+        return "TOOL", 2, "low", True
+
+    # has_tools sharpens an otherwise ambiguous lookup, but never turns a
+    # plain Q&A into a tool request on its own.
+    if has_tools and _CODING_VERB_RE.search(lowered) and _FILE_PATH_RE.search(text):
+        return "TOOL", 2, "low", True
+
+    return "CHAT", 2, "low", False
+
+
+def classify_request(
+    messages: list[dict[str, Any]] | str,
+    *,
+    has_tools: bool = False,
+    session_id: str = "",
+    cached_coding: bool = False,
 ) -> dict[str, Any]:
-    """
-    Run the 2B frontdesk model to classify the user's intent.
-
-    The full conversation context (last N messages, newest-first
-    truncation) is passed so the 2B model can reference earlier
-    exchanges when classifying intent and complexity.
+    """Classify a request deterministically, with no I/O of any kind.
 
     Parameters
     ----------
-    user_text : str
-        The full conversation context (not just the latest message).
-        Should be pre-built by the caller with newest-first truncation.
-    database : Database or None
-        Used to inject the current project roster into the prompt.
-    frontdesk_port : int
-        TCP port of the frontdesk llama.cpp server, resolved live from
-        the systemd unit file by the caller.  When ``> 0``, passed
-        through to ``call_llm()`` which constructs the URL directly,
-        bypassing the hard-coded ``LLAMA_ENDPOINTS`` fallback.  Defaults
-        to 0 (uses the dict fallback).
-    available_tool_names : list[str] or None
-        Names of tools provided by the client (e.g. ``["web_search"]``).
-        Injected into the frontdesk prompt so the 2B model knows what
-        tools are available and can accurately decide whether
-        ``tools_required`` should be true.  Without this context the
-        2B model cannot know that e.g. "what's the weather?" needs
-        web_search.
+    messages : list[dict] or str
+        The conversation messages (or a raw user-text string). Only the
+        latest user turn drives scoring; Nanobot runtime-metadata footers
+        are stripped first. Earlier user turns are consulted only for short
+        anaphoric follow-ups such as "do that".
+    has_tools : bool
+        True when the client supplied tool definitions.
+    session_id : str
+        Accepted for call-site symmetry; the coding-decision signal is
+        passed explicitly via ``cached_coding``.
+    cached_coding : bool
+        True when this session already made a coding decision. Such a
+        follow-up stays on the CODE pathway.
 
     Returns
     -------
     dict
-        Classification result with keys: is_valid, intent, priority,
-        complexity, project_name, is_factual, tools_required.
-        Falls back to safe defaults on failure.
+        Exactly ``is_valid``, ``intent``, ``priority``, ``complexity``,
+        ``project_name``, ``is_factual`` and ``tools_required``.
     """
-    defaults: dict[str, Any] = {
-        "is_valid": True,
+    raw = strip_runtime_metadata(_latest_user_text(messages))
+    result: dict[str, Any] = {
+        "is_valid": not is_noise_text(raw),
         "intent": "CHAT",
         "priority": 2,
         "complexity": "low",
@@ -443,96 +622,26 @@ async def classify_with_frontdesk(
         "tools_required": False,
     }
 
-    try:
-        # ---- Build the full prompt with project list injected --------------
-        base_prompt = await asyncio.to_thread(_get_frontdesk_prompt)
+    score_text = raw
+    word_count = len(re.findall(r"\b[\w'-]+\b", raw, re.UNICODE))
+    if word_count <= 6 and _ANAPHORIC_RE.search(raw):
+        earlier = strip_runtime_metadata(_earlier_user_text(messages))
+        if earlier:
+            score_text = earlier
 
-        # Build project list string for injection
-        project_list_str = "No existing projects."
-        if database:
-            try:
-                projects = await database.get_all_projects()
-                if projects:
-                    lines = []
-                    for p in projects:
-                        name = p.get("display_name", p["id"])
-                        root = p.get("root_path", "")
-                        lines.append(
-                            f"- {p['id']}: {name}"
-                            + (f" ({root})" if root else "")
-                        )
-                    project_list_str = "\n".join(lines)
-            except (sqlite3.Error, OSError, ValueError):
-                logger.debug("Failed to fetch project list (non-critical)")
+    intent, priority, complexity, tools_required = _score_intent(
+        score_text, has_tools=has_tools,
+    )
+    if cached_coding and intent == "CHAT":
+        intent, priority, complexity = "CODE", 2, "medium"
 
-        # Inject project list into prompt
-        prompt = base_prompt.replace("{project_list}", project_list_str)
-
-        # ---- Call the frontdesk model via the legacy /completion endpoint ----
-        # The 2B frontdesk model uses raw completions (not chat API) for
-        # structured JSON-GBNF output.  This is the same endpoint used by
-        # the ZRAM keepalive worker and other CPU-bound classifiers.
-        from llm import call_model
-
-        # Build the full prompt: system instructions + user request.
-        # NOTE: available_tool_names are NOT injected into the prompt.
-        # Injecting conversational tool hints confuses the 2B model into
-        # answering the user's request directly instead of outputting JSON.
-        # Tool-need detection is handled deterministically by the
-        # TOOL_KEYWORDS heuristic in routes.py.
-        full_prompt = prompt + "\n\nUser request: " + user_text
-
-        content = await call_model(
-            port=frontdesk_port,
-            prompt=full_prompt,
-            profile="json_gbnf",       # Enforce structured JSON output
-            max_tokens=256,
-        )
-        content = content.strip()
-
-        # Strip markdown fences if present
-        if content.startswith("```"):
-            content = content.split("\n", 1)[-1].rsplit("```", 1)[0]
-
-        # Use raw_decode to extract ONLY the first complete JSON object.
-        # The 2B frontdesk model sometimes outputs concatenated objects
-        # (e.g. {"intent":"CHAT","priority":2}{"extra":"garbage"}) which
-        # would cause json.loads() to fail or produce malformed values
-        # like "priority": "}{" leaking into the user-visible triage message.
-        # raw_decode returns (parsed_dict, end_index) and ignores trailing junk.
-        decoder = json.JSONDecoder()
-        classification, _ = decoder.raw_decode(content)
-
-        # Normalize priority: the GBNF schema defines it as a string but
-        # the frontdesk prompt says integers.  Handle both cases so that
-        # named strings ("high", "normal", "background") or malformed
-        # values never leak into user-visible output.
-        raw_priority = classification.get("priority", 2)
-        if isinstance(raw_priority, str):
-            raw_lower = raw_priority.strip().lower()
-            if raw_lower in ("high", "1"):
-                classification["priority"] = 1
-            elif raw_lower in ("background", "low", "3"):
-                classification["priority"] = 3
-            elif raw_lower in ("normal", "2"):
-                classification["priority"] = 2
-            else:
-                # Unrecognized string — try int conversion, fallback to 2
-                try:
-                    classification["priority"] = int(raw_lower)
-                except (ValueError, TypeError):
-                    classification["priority"] = 2
-        elif isinstance(raw_priority, (int, float)):
-            classification["priority"] = int(raw_priority)
-        else:
-            classification["priority"] = 2
-
-        # Merge with defaults to ensure all 7 keys are present
-        return {**defaults, **classification}
-
-    except (httpx.HTTPError, json.JSONDecodeError, OSError):
-        logger.exception("Frontdesk classification failed — using defaults")
-        return defaults
+    result["intent"] = intent
+    result["priority"] = priority
+    result["complexity"] = complexity
+    result["tools_required"] = tools_required
+    result["is_factual"] = _FACTUAL_RE.search(score_text.lower()) is not None
+    result["project_name"] = extract_project_context(score_text)["project"]
+    return result
 
 
 _CODING_DIFFICULTY_PROMPT = (
@@ -590,9 +699,9 @@ async def evaluate_coding_task(
 ) -> dict[str, Any]:
     """Ask the PolyStrata server to judge a coding task's difficulty and
     recommend a route (opencode vs local).  Uses ``/v1/chat/completions``
-    on ``POLYSTRATA_PORT``; the caller may pass any port.  The 2B frontdesk
-    proved too weak for this judgment (it called a 12-file refactor
-    "low/local"), so the gate feeds professional.  ``sampling_table`` is
+    on ``POLYSTRATA_PORT``; the caller may pass any port. Deterministic
+    classification cannot judge task difficulty, so the gate feeds
+    professional. ``sampling_table`` is
     the caller's startup table; without it the built-in plan S3 off row
     applies.  No file is read here.  Best-effort: on any failure or a
     missed 15 s deadline it returns safe defaults (difficulty medium,
@@ -624,7 +733,7 @@ async def evaluate_coding_task(
         )
         content = str(result["choices"][0]["message"]["content"]).strip()
 
-        # Strip markdown fences if present (mirrors classify_with_frontdesk).
+        # Strip markdown fences if present before extracting JSON.
         if content.startswith("```"):
             content = content.split("\n", 1)[-1].rsplit("```", 1)[0]
 
@@ -657,8 +766,8 @@ async def evaluate_coding_task(
         )
         assessment = dict(defaults)
 
-    # Deterministic complexity escalation (safety net over the small 2B
-    # frontdesk model, mirroring the routing-layer keyword heuristics).
+    # Deterministic complexity escalation (safety net over the model's
+    # own difficulty judgment, mirroring the routing-layer keyword sets).
     # The 2B model under-judges complex multi-file work as "local" — a
     # 12-file refactor came back low/local.  Strong complexity signals in
     # the task text force an opencode recommendation so the user never
@@ -693,118 +802,6 @@ async def evaluate_coding_task(
 # Model resolution
 # ---------------------------------------------------------------------------
 
-
-def _safe_json_parse(text: str) -> Any:
-    """Best-effort JSON extraction from a model reply (the first {...}
-    block).  Returns None on failure."""
-    import json as _json
-    try:
-        return _json.loads(text.strip())
-    except ValueError:
-        pass
-    try:
-        start = text.find("{")
-        end = text.rfind("}")
-        if 0 <= start < end:
-            return _json.loads(text[start:end + 1])
-    except ValueError:
-        pass
-    return None
-
-
-async def reclassify_with_professional(
-    user_text: str,
-    model_port: int = 0,
-    sampling_table: Optional[SamplingTable] = None,
-) -> dict[str, Any]:
-    """Ask the professional model to reclassify a request before answering.
-
-    The 2B frontdesk under-judges complex work (it called a 12-file
-    refactor "low").  The professional's reclassification runs on the
-    SAME context the answering pass will use — the professional's
-    KV-cache makes the reclassification preprocessing reusable by the
-    answering call, so the added latency is the marginal decode, not a
-    full re-read.  ``sampling_table`` is the caller's startup table;
-    without it the built-in plan S3 off row applies.  No file is read
-    here.  The proxy then assigns the correct intent-based sampling
-    parameters to the actual answering call.  Best-effort: on any
-    failure returns {} so the frontdesk's classification stands.
-    """
-    defaults: dict[str, Any] = {}
-    try:
-        from llm import UpstreamHTTPError, UpstreamUnavailableError, call_llm
-
-        prompt = (
-            "You are the proxy's reclassifier.  Given the request context "
-            "below, reclassify it for correct routing and sampling.  Reply "
-            "with EXACTLY this JSON — no commentary, no markdown:\n"
-            '{"intent": "CHAT|TOOL|CODE|SCHOLAR|IMAGE|PROFESSIONAL", '
-            '"priority": 1|2|3, "complexity": "low|medium|high", '
-            '"parameters": {"temperature": 0.0-1.5, "top_p": 0.0-1.0, '
-            '"thinking_budget_tokens": 0-8192}}\n'
-            "Guidance: coding and multi-step work -> CODE; research/deep "
-            "analysis -> SCHOLAR; image-bearing requests -> IMAGE; casual "
-            "conversation -> CHAT; tool-requiring requests -> TOOL.  "
-            "Priority 1 = heavy model required, 3 = light.  "
-            "Parameters: complex/analytic work benefits from lower "
-            "temperature (0.1-0.3) and a thinking budget; casual chat from "
-            "higher temperature; simple factual answers from zero thinking.\n"
-            f"REQUEST CONTEXT:\n{user_text[:4000]}"
-        )
-        body = {
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 256,
-            "reasoning_effort": "off",
-            **_off_sampling_fields(sampling_table),
-        }
-        port = model_port or POLYSTRATA_PORT
-        chat_result = await asyncio.wait_for(
-            call_llm("professional", body, port=port), timeout=15.0,
-        )
-        text = str(chat_result["choices"][0]["message"]["content"]).strip()
-        payload = _safe_json_parse(text)
-        if not isinstance(payload, dict):
-            return defaults
-        result = dict(defaults)
-        if isinstance(payload.get("intent"), str):
-            result["intent"] = payload["intent"].upper()
-        # Values are clamped + type-checked: the reclassifier's output is
-        # steerable via prompt injection in user_text, and unclamped values
-        # would flow straight into the generation sampling parameters.
-        prio = payload.get("priority")
-        if isinstance(prio, int) and 1 <= prio <= 3:
-            result["priority"] = prio
-        if isinstance(payload.get("complexity"), str):
-            result["complexity"] = payload["complexity"].lower()
-        if isinstance(payload.get("parameters"), dict):
-            params: dict[str, Any] = {}
-            temp = payload["parameters"].get("temperature")
-            if isinstance(temp, (int, float)) and 0.0 <= float(temp) <= 1.5:
-                params["temperature"] = float(temp)
-            top_p = payload["parameters"].get("top_p")
-            if isinstance(top_p, (int, float)) and 0.0 <= float(top_p) <= 1.0:
-                params["top_p"] = float(top_p)
-            tb = payload["parameters"].get("thinking_budget_tokens")
-            if isinstance(tb, int) and 0 <= tb <= 8192:
-                params["thinking_budget_tokens"] = tb
-            if params:
-                result["parameters"] = params
-        return result
-    except TimeoutError:
-        logger.warning("Professional reclassification timed out — using defaults")
-        return defaults
-    except (
-        httpx.HTTPError,
-        json.JSONDecodeError,
-        OSError,
-        ValueError,
-        AttributeError,
-        KeyError,
-        IndexError,
-        UpstreamHTTPError,
-        UpstreamUnavailableError,
-    ):
-        return defaults
 
 def resolve_model(intent: str, is_lane_b: bool = False) -> str:
     """
@@ -843,7 +840,7 @@ async def resolve_route_for_lane_a(
     Parameters
     ----------
     classification : dict
-        Frontdesk classification result (intent, priority, project, etc.).
+        Deterministic classification result (intent, priority, project, etc.).
     systemd : SystemdController
         Used for port resolution and GPU occupancy checks.
 

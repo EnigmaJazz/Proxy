@@ -1,8 +1,8 @@
 """Endpoint and port-resolution contract for the single PolyStrata server.
 
-Covers S1 and S9: every large-model domain resolves to the one PolyStrata port,
-Front Desk always uses the fixed FRONTDESK_PORT (no unit file is read), and
-``/v1/models`` is built from constants and never from systemd discovery.
+Covers S1 and S9: every model domain resolves to the one PolyStrata port,
+including the retired "frontdesk" name and unknown names, and ``/v1/models``
+is built from constants and never from systemd discovery.
 
 No test in this file contacts a live port or runs systemctl.
 """
@@ -49,42 +49,42 @@ class TestSingleServerConstants:
         assert constants.POLYSTRATA_BASE_URL == "http://127.0.0.1:18600/v1"
         assert constants.POLYSTRATA_MODEL == "qwen4-35b-a3b-ud-iq4_xs"
         assert constants.POLYSTRATA_HEALTH_URL == "http://127.0.0.1:18600/health"
-        assert constants.FRONTDESK_PORT == 13100
         assert constants.MAX_STOP_SEQUENCES == 4
 
-    def test_all_large_model_endpoints_share_one_url(self) -> None:
+    def test_all_model_endpoints_share_one_url(self) -> None:
         url = constants.POLYSTRATA_BASE_URL + "/chat/completions"
         for key in ("professional", "chatter", "scholar", "creative", "architect", "coder"):
             assert constants.LLAMA_ENDPOINTS[key] == url
+        assert "frontdesk" not in constants.LLAMA_ENDPOINTS
 
-    def test_frontdesk_and_cloud_endpoints(self) -> None:
-        assert constants.LLAMA_ENDPOINTS["frontdesk"] == (
-            "http://127.0.0.1:13100/v1/chat/completions"
-        )
+    def test_cloud_endpoint(self) -> None:
         assert constants.LLAMA_ENDPOINTS["cloud"] == (
             "https://openrouter.ai/api/v1/chat/completions"
         )
 
     def test_context_windows(self) -> None:
-        assert constants.RUNTIME_CONTEXT_WINDOWS["frontdesk"] == 12_288
-        for key in ("professional", "chatter", "scholar", "creative", "architect", "coder"):
-            assert constants.RUNTIME_CONTEXT_WINDOWS[key] == 131_072
+        for key, window in constants.RUNTIME_CONTEXT_WINDOWS.items():
+            assert window == 131_072, f"{key} has a non-shared window"
+        assert "frontdesk" not in constants.RUNTIME_CONTEXT_WINDOWS
 
 
 class TestGetPort:
-    """One port rule: PolyStrata for every domain except Front Desk."""
+    """One port rule: PolyStrata for every domain, including retired names."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "domain",
-        ["professional", "coder", "scholar", "chatter", "architect", "creative"],
+        [
+            "professional", "coder", "scholar", "chatter", "architect",
+            "creative", "frontdesk", "no-such-domain",
+        ],
     )
-    async def test_large_model_domain_uses_polystrata_port(
+    async def test_every_domain_uses_polystrata_port(
         self, domain: str, tmp_path: Path,
     ) -> None:
         _fresh, cls = _real_systemd()
         ctrl = cls(systemd_dir=str(tmp_path))
-        assert await ctrl.get_port(domain) == 18600
+        assert await ctrl.get_port(domain) == constants.POLYSTRATA_PORT
 
     @pytest.mark.asyncio
     async def test_unknown_domain_uses_polystrata_port_not_13109(
@@ -98,8 +98,8 @@ class TestGetPort:
         assert port != 13109
 
     @pytest.mark.asyncio
-    async def test_frontdesk_ignores_unit_file_port(self, tmp_path: Path) -> None:
-        """A unit file with a different --port must not change Front Desk."""
+    async def test_unit_file_port_is_ignored(self, tmp_path: Path) -> None:
+        """A unit file with a different --port must not change resolution."""
         _fresh, cls = _real_systemd()
         ctrl = cls(systemd_dir=str(tmp_path))
         unit = tmp_path / "llama-frontdesk.service"
@@ -107,36 +107,29 @@ class TestGetPort:
             'ExecStart=/usr/bin/llama-server --host 127.0.0.1 --port 13111\n',
             encoding="utf-8",
         )
-        assert await ctrl.get_port("frontdesk") == constants.FRONTDESK_PORT
-
-    @pytest.mark.asyncio
-    async def test_frontdesk_without_unit_file_uses_13100(self, tmp_path: Path) -> None:
-        _fresh, cls = _real_systemd()
-        ctrl = cls(systemd_dir=str(tmp_path))
-        assert not (tmp_path / "llama-frontdesk.service").exists()
-        assert await ctrl.get_port("frontdesk") == constants.FRONTDESK_PORT
+        assert await ctrl.get_port("frontdesk") == constants.POLYSTRATA_PORT
 
     @pytest.mark.asyncio
     async def test_port_is_cached_after_first_lookup(self, tmp_path: Path) -> None:
         """The cached value stays stable even if a unit file appears later."""
         _fresh, cls = _real_systemd()
         ctrl = cls(systemd_dir=str(tmp_path))
-        assert await ctrl.get_port("frontdesk") == constants.FRONTDESK_PORT
+        assert await ctrl.get_port("frontdesk") == constants.POLYSTRATA_PORT
 
         unit = tmp_path / "llama-frontdesk.service"
         unit.write_text("ExecStart=/x --port 13111\n", encoding="utf-8")
-        assert await ctrl.get_port("frontdesk") == constants.FRONTDESK_PORT
+        assert await ctrl.get_port("frontdesk") == constants.POLYSTRATA_PORT
 
     @pytest.mark.asyncio
     async def test_nonexistent_systemd_dir_still_resolves_ports(
         self, tmp_path: Path,
     ) -> None:
-        """Both fixed ports resolve even when the systemd dir is absent."""
+        """Every port resolves even when the systemd dir is absent."""
         _fresh, cls = _real_systemd()
         missing = tmp_path / "no-such-dir"
         ctrl = cls(systemd_dir=str(missing))
         assert not missing.exists()
-        assert await ctrl.get_port("frontdesk") == constants.FRONTDESK_PORT
+        assert await ctrl.get_port("frontdesk") == constants.POLYSTRATA_PORT
         assert await ctrl.get_port("professional") == constants.POLYSTRATA_PORT
 
 
@@ -149,20 +142,12 @@ def _expected_models() -> list[dict[str, Any]]:
         "port": 0,
     }]
     for key in constants.ALL_MODEL_KEYS:
-        if key == "frontdesk":
-            models.append({
-                "id": key,
-                "object": "model",
-                "owned_by": "frontdesk",
-                "port": constants.FRONTDESK_PORT,
-            })
-        else:
-            models.append({
-                "id": key,
-                "object": "model",
-                "owned_by": "polystrata",
-                "port": constants.POLYSTRATA_PORT,
-            })
+        models.append({
+            "id": key,
+            "object": "model",
+            "owned_by": "polystrata",
+            "port": constants.POLYSTRATA_PORT,
+        })
     for key in sorted(constants.BRIDGE_MODEL_KEYS):
         models.append({
             "id": key,

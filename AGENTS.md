@@ -16,7 +16,7 @@ project-specific.
 
 - `proxy.py` — FastAPI app + lifespan + AppState wiring
 - `routes.py` — chat-completions endpoint, parameter build, SSE streaming
-- `routing.py` — RouteDecision, ROUTE_MAP, resolve_route_for_lane_a, frontdesk classifier
+- `routing.py` — RouteDecision, ROUTE_MAP, resolve_route_for_lane_a, deterministic classifier
 - `constants.py` — single source of truth for endpoints, hardware limits, field sets
 - `llm.py` — `open_chat_stream`, `stream_llm`, `call_llm`, status-first upstream open, controlled retries
 - `database.py` — SQLite job queue (enqueue/complete/fail/stream chunks)

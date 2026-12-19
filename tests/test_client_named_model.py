@@ -7,7 +7,7 @@ These regression tests pin three contracts:
    different one.
 2. Client sampling parameters (temperature/top_p/max_tokens) are forwarded
    verbatim when the client picks the model — no proxy override.
-3. The auto-routing path still applies profile values to the payload (R17).
+3. The auto-routing path applies the mode's sampling set to the payload.
 """
 from __future__ import annotations
 
@@ -19,8 +19,9 @@ import pytest
 import pytest_asyncio
 
 import proxy
-from profile_loader import ModelProfileTable
+from profile_loader import SamplingTable
 from routing import RouteDecision
+from tests.conftest import as_open
 
 
 # ---------------------------------------------------------------------------
@@ -43,7 +44,6 @@ async def r19_client() -> Any:
     proxy.app.state.systemd = _NoOpSystemd()
     proxy.app.state.cooler = _NoOpCooling()
     proxy.app.state.hardware = None
-    proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
 
@@ -56,30 +56,40 @@ async def r19_client() -> Any:
 # Test helpers
 # ---------------------------------------------------------------------------
 
-def _make_profile_table() -> ModelProfileTable:
-    """Build a deterministic profile table for the tests."""
-    return ModelProfileTable([
-        {
-            "model": "chatter",
-            "intent": "chat",
-            "temperature": 0.7,
-            "top_p": 1.0,
-            "max_tokens": 235929,
-            "thinking_budget_tokens": 0,
+_OFF_SAMPLING: dict[str, float] = {
+    "temperature": 0.7, "top_p": 1.0, "top_k": 20, "min_p": 0.0,
+    "presence_penalty": 1.5, "repetition_penalty": 1.0,
+}
+_THINKING_SAMPLING: dict[str, float] = {
+    "temperature": 0.2, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+    "presence_penalty": 0.0, "repetition_penalty": 1.0,
+}
+
+
+def _make_profile_table() -> SamplingTable:
+    """Build the six-field rows these tests need.
+
+    Assertion changed: the profile lookup is replaced by one mode table.
+    Auto requests take the CHAT mode's 0.7/1.0 set and max_tokens comes
+    from the client (4096 when absent); thinking_budget_tokens is gone.
+    """
+    return SamplingTable(
+        modes={
+            "off": dict(_OFF_SAMPLING),
+            "low": dict(_THINKING_SAMPLING),
+            "high": dict(_THINKING_SAMPLING),
         },
-        {
-            "model": "coder",
-            "intent": "code",
-            "temperature": 0.2,
-            "top_p": 0.95,
-            "max_tokens": 235929,
-            "thinking_budget_tokens": 4096,
+        task_modes={
+            "CHAT": "off", "TOOL": "low", "CODE": "high", "IMAGE": "low",
+            "PROFESSIONAL": "low", "SCHOLAR": "high", "CREATIVE": "off",
+            "ARCHITECT": "high", "DREAM": "low", "RECLASSIFIER": "off",
+            "CODING_GATE": "off", "LANE_B": "high",
         },
-    ])
+    )
 
 
 def _classification() -> dict[str, Any]:
-    """Return a deterministic CHAT classification from the frontdesk."""
+    """Return a deterministic CHAT classification from the classifier."""
     return {
         "is_valid": True,
         "intent": "CHAT",
@@ -141,7 +151,7 @@ class _StreamCapture:
 
 def _install_profiles() -> None:
     """Install a deterministic profile table on ``proxy.app.state``."""
-    proxy.app.state.model_profiles = _make_profile_table()
+    proxy.app.state.sampling_table = _make_profile_table()
 
 
 # ---------------------------------------------------------------------------
@@ -158,9 +168,9 @@ class TestClientNamedModel:
         """Contract 1: ``model='coder'`` → ``stream_llm(endpoint='coder')``."""
         _install_profiles()
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ), \
              patch(
@@ -189,9 +199,9 @@ class TestClientNamedModel:
         """Contract 2: client sampling params forwarded verbatim (R1/R7)."""
         _install_profiles()
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ), \
              patch(
@@ -222,12 +232,12 @@ class TestClientNamedModel:
     async def test_auto_routed_uses_profile_values(
         self, r19_client,
     ) -> None:
-        """Contract 3: ``model='auto'`` applies profile values (R17 regression)."""
+        """Contract 3: ``model='auto'`` applies the mode sampling set."""
         _install_profiles()
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ), \
              patch(
@@ -252,7 +262,7 @@ class TestClientNamedModel:
         assert capture.payload is not None
         assert capture.payload["temperature"] == 0.7
         assert capture.payload["top_p"] == 1.0
-        assert capture.payload["max_tokens"] == 235929
+        assert capture.payload["max_tokens"] == 1234
 
 
 # ---------------------------------------------------------------------------
@@ -308,7 +318,7 @@ class TestTriageMessage:
         assert "13109" in msg
         # The classifier's suggestion is preserved as context, not the
         # primary classification claim.
-        assert "frontdesk suggested CHAT" in msg
+        assert "classifier suggested CHAT" in msg
 
     def test_client_override_mentions_correct_intent(self) -> None:
         """The classifier's intent is shown for context, regardless of
@@ -319,8 +329,8 @@ class TestTriageMessage:
                 self._route(model_key="professional", intent=classified_intent),
                 client_named_model=True,
             )
-            assert f"frontdesk suggested {classified_intent}" in msg, (
-                f"expected 'frontdesk suggested {classified_intent}' in {msg!r}"
+            assert f"classifier suggested {classified_intent}" in msg, (
+                f"expected 'classifier suggested {classified_intent}' in {msg!r}"
             )
             assert "classified as" not in msg, (
                 f"override message must not say 'classified as': {msg!r}"

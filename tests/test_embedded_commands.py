@@ -1,4 +1,4 @@
-"""Regression tests for embedded CLI commands and frontdesk project flow.
+"""Regression tests for embedded CLI commands and classifier project flow.
 
 Two real bugs are covered here:
 
@@ -7,7 +7,7 @@ Two real bugs are covered here:
    context lines (e.g. ``[user]: /pause 30``), so ``.match()`` never
    succeeded.  They now use ``.search()`` like the ``/cloud`` regex.
 
-2. The frontdesk classifier emits ``project_name``, but two call sites
+2. The classifier emits ``project_name``, but two call sites
    read ``classification.get("project")`` (always ``None``) and the
    project fallback compared ``extract_project_context`` against a
    ``"default"`` sentinel it never returns.  The classifier's project
@@ -24,6 +24,7 @@ import pytest_asyncio
 
 import proxy
 from fastapi.responses import JSONResponse
+from tests.conftest import as_open
 
 
 def _classification(*, project_name: str = "general") -> dict[str, Any]:
@@ -80,7 +81,6 @@ async def cmd_client() -> Any:
     proxy.app.state.systemd = _NoOpSystemd()
     proxy.app.state.cooler = _NoOpCooling()
     proxy.app.state.hardware = None
-    proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
 
@@ -143,9 +143,9 @@ class TestClassificationProjectNameFlowsThrough:
     async def test_project_name_is_used_not_general(self, cmd_client) -> None:
         capture = _StreamCapture()
         mock_get_project = AsyncMock(return_value="proj-1")
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification(project_name="myproject")),
              ), \
              patch.object(

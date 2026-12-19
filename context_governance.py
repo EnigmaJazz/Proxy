@@ -42,6 +42,7 @@ from constants import (
     ESTIMATED_CHARS_PER_TOKEN,
     MAX_TOOL_RESULT_CHARS,
     OFFLOAD_MAX_FILES,
+    PICTURE_TOKEN_COST,
     READ_FILE_RESULT_CHARS,
     SNIP_SAFETY_BUFFER_TOKENS,
     TOOL_RESULT_PREVIEW_CHARS,
@@ -281,15 +282,37 @@ def _input_budget(context_window: int, max_output_tokens: int) -> int:
 
 
 def _estimate_tokens(message: dict[str, Any]) -> int:
+    """Estimate tokens in one message for the input-budget snip.
+
+    A typed picture part costs a fixed ``PICTURE_TOKEN_COST``; its payload is
+    never counted as text. Every other character is SUMMED first and divided
+    once, so no per-part remainder is lost. String content is counted by its
+    full character length: a data URL written as text is just text here.
+    """
     content = message.get("content")
     if isinstance(content, str):
+        if not content:
+            return 0
         return max(1, len(content) // ESTIMATED_CHARS_PER_TOKEN)
     if isinstance(content, list):
-        total = sum(
-            len(str(part.get("text", ""))) if isinstance(part, dict) else len(str(part))
-            for part in content
-        )
-        return max(1, total // ESTIMATED_CHARS_PER_TOKEN)
+        if not content:
+            return 0
+        pictures = 0
+        chars = 0
+        for part in content:
+            if not isinstance(part, dict):
+                chars += len(str(part))
+                continue
+            if part.get("type") in ("image_url", "image"):
+                pictures += 1
+                continue
+            text = part.get("text")
+            if text is not None:
+                chars += len(str(text))
+        tokens = chars // ESTIMATED_CHARS_PER_TOKEN
+        if pictures:
+            return pictures * PICTURE_TOKEN_COST + tokens
+        return max(1, tokens)
     return 1
 
 

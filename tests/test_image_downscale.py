@@ -22,6 +22,7 @@ import pytest_asyncio
 import proxy
 import routes
 from image_downscale import _fetch_remote, downscale_images
+from tests.conftest import as_open
 
 
 def _png_b64(width: int, height: int) -> str:
@@ -293,10 +294,9 @@ async def image_client(monkeypatch: pytest.MonkeyPatch) -> Any:
     proxy.app.state.systemd = _NoOpSystemd()
     proxy.app.state.cooler = _NoOpCooling()
     proxy.app.state.hardware = None
-    proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
-    proxy.app.state.model_profiles = None
+    proxy.app.state.sampling_table = None
 
     transport = httpx.ASGITransport(app=proxy.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -323,7 +323,7 @@ class TestWire:
     async def test_image_request_downscaled_outbound(self, image_client: Any) -> None:
         original = _png_b64(64, 3200)
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture):
+        with patch("routes.open_chat_stream", new=as_open(capture)):
             response = await image_client.post(
                 "/v1/chat/completions",
                 json={
@@ -350,7 +350,7 @@ class TestWire:
     async def test_opt_out_header_preserves_original(self, image_client: Any) -> None:
         original = _png_b64(64, 3200)
         capture = _StreamCapture()
-        with patch("routes.stream_llm", new=capture):
+        with patch("routes.open_chat_stream", new=as_open(capture)):
             response = await image_client.post(
                 "/v1/chat/completions",
                 json={

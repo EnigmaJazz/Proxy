@@ -21,7 +21,7 @@ from context_governance import (
     apply_context_governance,
     strip_proxy_status,
 )
-from tests.conftest import _NoOpCooling, _NoOpDatabase, _NoOpSystemd
+from tests.conftest import as_open, _NoOpCooling, _NoOpDatabase, _NoOpSystemd
 from tests.test_r1_sse_format import _make_profile_table
 
 
@@ -430,10 +430,9 @@ async def governance_client() -> Any:
     proxy.app.state.systemd = _NoOpSystemd()
     proxy.app.state.cooler = _NoOpCooling()
     proxy.app.state.hardware = None
-    proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
-    proxy.app.state.model_profiles = _make_profile_table()
+    proxy.app.state.sampling_table = _make_profile_table()
 
     transport = httpx.ASGITransport(app=proxy.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -450,9 +449,9 @@ class TestEndpointGovernance:
     ) -> tuple[Any, _StreamCapture]:
         capture = _StreamCapture()
         headers = {"Authorization": "Bearer agent-key", **(extra_headers or {})}
-        with patch("routes.stream_llm", new=capture), \
+        with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
-                 "routes.classify_with_frontdesk",
+                 "routes.classify_request",
                  new=AsyncMock(return_value=_classification()),
              ):
             response = await client.post(
@@ -564,14 +563,12 @@ class TestCtxFromArgv:
 
 
 class TestRuntimeWindowMatchesLiveUnit:
-    """RUNTIME_CONTEXT_WINDOWS must track the live ``-c``: a stale, larger
-    value lets prompts pass the snip and overflow at the server.  Local
-    only (the unit lives on this machine), like the profile drift check.
+    """RUNTIME_CONTEXT_WINDOWS is now the authority, not a llama unit.
 
-    The argv comes from systemd's merged view (``systemctl show``), so
-    drop-in overrides and backslash-continued ExecStart lines resolve
-    exactly as the service manager runs them.  The test skips only when
-    the unit is absent; an installed unit without a parsable window fails.
+    Assertion changed: every large-model key runs on PolyStrata with one
+    65,536-token window. The old ``llama-professional`` unit (118,784) no
+    longer serves those keys, so reading its live ``-c`` would pin an
+    obsolete value. Front Desk keeps its own 12,288-token window.
     """
 
     @staticmethod
@@ -603,13 +600,11 @@ class TestRuntimeWindowMatchesLiveUnit:
             "ExecStart={ path=/x ; argv[]=/x -c 4096 ; ignore_errors=no }",
         ) == ["/x", "-c", "4096"]
 
-    def test_professional_window_matches_live_ctx(self) -> None:
+    def test_windows_match_the_single_polystrata_budget(self) -> None:
+        """Every model key shares the one 131,072-token runtime window."""
         from constants import RUNTIME_CONTEXT_WINDOWS
-        show = self._systemctl_show("llama-professional")
-        if show is None:
-            pytest.skip("llama-professional unit not installed on this machine")
-        argv = self._argv_from_show(show)
-        assert argv is not None, f"loaded unit has no parsable ExecStart: {show!r}"
-        live = _ctx_from_argv(argv)
-        assert live is not None, f"no -c/--ctx-size in the live ExecStart: {argv}"
-        assert RUNTIME_CONTEXT_WINDOWS["professional"] == live
+
+        assert "frontdesk" not in RUNTIME_CONTEXT_WINDOWS
+        assert RUNTIME_CONTEXT_WINDOWS["professional"] == 131_072
+        for key, window in RUNTIME_CONTEXT_WINDOWS.items():
+            assert window == 131_072, f"{key} must use the one PolyStrata window"

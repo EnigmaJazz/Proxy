@@ -18,7 +18,7 @@ Glass Pipe Rule:
     system prompts or user messages sent by external frontends.
     Prompting is strictly the responsibility of the client software.
     The proxy may only generate prompts for its own internal routing
-    tasks (frontdesk classification).
+    tasks (deterministic classification).
 
 Usage::
 
@@ -75,7 +75,6 @@ from constants import (
     PROJECT_ROOT,
     DB_PATH,
     SENSOR_INTERVAL,
-    HEAVY_MODELS,
 )
 from database import Database
 from systemd import SystemdController
@@ -93,7 +92,7 @@ from opencode_bridge import (
     opencode_escalation,
 )
 from constants import CLOUD_ESCALATION_BACKEND
-from profile_loader import load_model_profiles, ModelProfileTable
+from profile_loader import load_model_profiles, SamplingTable
 
 # Route handlers (imported from routes.py)
 from routes import (
@@ -127,12 +126,10 @@ class AppState:
         Monotonic timestamp of server start (for uptime calculation).
     active_priority : int
         Current active job priority (1=HIGH, 2=NORMAL, 3=IDLE).
-    active_heavy_model : str or None
-        Domain name of the currently active heavy GPU model.
     requests_served : int
         Total number of requests processed since startup.
-    model_profiles : ModelProfileTable or None
-        Build-time-synced HF model profile table (R18).
+    sampling_table : SamplingTable or None
+        Hand-edited sampling table for the one PolyStrata server.
     pause_task : asyncio.Task or None
         Active queue-pause timer task.
     transition_pause : asyncio.Event
@@ -148,9 +145,8 @@ class AppState:
         self.hardware: Optional[HardwareGovernor] = None
         self.server_start_ts: float = time.time()
         self.active_priority: int = 3  # IDLE
-        self.active_heavy_model: Optional[str] = None
         self.requests_served: int = 0
-        self.model_profiles: Optional[ModelProfileTable] = None
+        self.sampling_table: Optional[SamplingTable] = None
         self.pause_task: Optional[asyncio.Task] = None
         self.transition_pause: asyncio.Event = asyncio.Event()
         self.thermal_halt: asyncio.Event = asyncio.Event()
@@ -213,7 +209,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     2. Initialise SystemdController
     3. Initialise CoolingStateMachine, write BASELINE
     4. Initialise HardwareGovernor
-    5. Load model profiles
+    5. Load the hand-edited sampling table
     6. Spawn background tasks (thermal monitor, queue worker, ZRAM keepalive)
     7. Restore pending jobs from database
 
@@ -243,8 +239,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     hw = HardwareGovernor()
     state.hardware = hw
 
-    # ---- 5. Model profiles (R18) -------------------------------------------
-    state.model_profiles = load_model_profiles(
+    # ---- 5. Sampling table --------------------------------------------------
+    state.sampling_table = load_model_profiles(
         PROJECT_ROOT / "config" / "model_profiles.yaml"
     )
 
@@ -265,9 +261,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Queue worker (processes enqueued jobs from the database)
     queue_task = asyncio.create_task(queue_worker(state))
 
-    # ZRAM keepalive (pings core models to prevent Linux swap-out)
-    zram_task = asyncio.create_task(zram_keepalive_worker(state))
-
     # ---- 7. Restore pending jobs from database -----------------------------
     await _restore_pending_jobs(state)
 
@@ -279,7 +272,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("Shutting down Kinver Hybrid API Gateway...")
 
         # Cancel background tasks
-        for task in (thermal_task, queue_task, zram_task):
+        for task in (thermal_task, queue_task):
             task.cancel()
             try:
                 await task
@@ -346,7 +339,6 @@ async def queue_worker(state: AppState) -> None:
         try:
             intent = job["intent"]
             failure_count = job["failure_count"]
-            systemd = state.systemd
 
             # ---- CHAT / TOOL intents are handled by direct streaming --------
             # The queue worker must NOT steal these jobs from the direct
@@ -358,72 +350,78 @@ async def queue_worker(state: AppState) -> None:
                     "Job %s skipped by queue worker (intent=%s — handled by direct stream)",
                     job["id"], intent,
                 )
-                # Mark as completed so it doesn't get re-dequeued endlessly
+                # Mark as completed so it doesn't get re-dequeued endlessly;
+                # keep any stored partial_content checkpoint.
                 await db.complete_job(
                     job["id"],
                     finish_reason="stop",
-                    full_content="",
+                    full_content=job.get("partial_content") or "",
                 )
                 state.active_priority = 3
                 continue
 
-            # ---- Escalation matrix: failure_count → model tier ------------
+            # ---- failure_count=0: handled by the direct stream -------------
+            # The direct SSE path enqueues and serves these jobs itself.  The
+            # queue worker only marks them done so they cannot be dequeued
+            # again; a stored partial_content checkpoint is kept, not replaced
+            # with an empty string. It never starts, swaps or unloads a model.
             if failure_count == 0:
-                target_model = intent  # First attempt: use classified intent
-            elif failure_count == 1:
-                target_model = "professional"  # Second attempt: 35B MoE
-                logger.info("Job %s escalated to professional (failure_count=1)", job["id"])
-            elif failure_count == 2:
-                target_model = "coder"  # Third attempt: 27B Dense
-                logger.info("Job %s escalated to coder (failure_count=2)", job["id"])
-            else:
-                # Max local tiers exhausted → route to cloud
                 logger.info(
-                    "Job %s escalated to cloud (failure_count=%d, local exhausted)",
-                    job["id"], failure_count,
+                    "Job %s skipped by queue worker (failure_count=0 "
+                    "— handled by direct stream)",
+                    job["id"],
                 )
-                messages = json.loads(job["messages_json"])
-                user_text = " ".join(
-                    m["content"] for m in messages if m.get("role") == "user"
-                )
-                if CLOUD_ESCALATION_BACKEND == "opencode":
-                    logger.info(
-                        "Job %s escalated to opencode (failure_count=%d, local exhausted)",
-                        job["id"], failure_count,
-                    )
-                    cloud_resp = await opencode_escalation(failure_count, user_text)
-                else:
-                    cloud_resp = await openrouter_cloud_escalation(failure_count, user_text)
                 await db.complete_job(
                     job["id"],
-                    finish_reason="cloud_escalation",
-                    full_content=cloud_resp,
+                    finish_reason="stop",
+                    full_content=job.get("partial_content") or "",
                 )
                 state.active_priority = 3
                 continue
 
-            # Normalize to a known model key
-            if target_model not in systemd._port_cache:
-                # Default to professional if the model is unknown
-                target_model = "professional"
+            # ---- failure_count 1 or 2: finish locally, no cloud call --------
+            # Only failure_count >= 3 may send the user's text to a cloud
+            # backend.  Early failures complete with any partial content and
+            # never reach opencode or openrouter.
+            if failure_count < 3:
+                logger.info(
+                    "Job %s completed locally (failure_count=%d, no cloud call)",
+                    job["id"], failure_count,
+                )
+                await db.complete_job(
+                    job["id"],
+                    finish_reason="stop",
+                    full_content=job.get("partial_content") or "",
+                )
+                state.active_priority = 3
+                continue
 
-            # ---- Hot-swap if needed -----------------------------------------
-            # Liveness-probed: when the recorded state says the target is
-            # already active, the port is probed first — an external stop
-            # (unlock.sh ``systemctl isolate``) can kill the service while
-            # the record stays stale, and without the probe the job would
-            # stream to a dead port (2026-08-12, 1.5h of non-restart).
-            await _ensure_heavy_model_serving(systemd, target_model, state)
-
-            # ---- This is a queued job — update DB state and stream ----------
-            # For now, queued jobs complete in the queue worker
-            # Full streaming support will come in a future iteration
+            # ---- failure_count >= 3: cloud escalation -----------------------
+            # No local model tier is tried: the one PolyStrata unit is
+            # always serving and the queue worker never manages it.
+            logger.info(
+                "Job %s escalated to cloud (failure_count=%d)",
+                job["id"], failure_count,
+            )
+            messages = json.loads(job["messages_json"])
+            user_text = " ".join(
+                m["content"] for m in messages if m.get("role") == "user"
+            )
+            if CLOUD_ESCALATION_BACKEND == "opencode":
+                logger.info(
+                    "Job %s escalated to opencode (failure_count=%d)",
+                    job["id"], failure_count,
+                )
+                cloud_resp = await opencode_escalation(failure_count, user_text)
+            else:
+                cloud_resp = await openrouter_cloud_escalation(failure_count, user_text)
             await db.complete_job(
                 job["id"],
-                finish_reason="stop",
-                full_content=job.get("partial_content", ""),
+                finish_reason="cloud_escalation",
+                full_content=cloud_resp,
             )
-            logger.info("Job %s completed", job["id"])
+            state.active_priority = 3
+            continue
 
         except Exception:  # noqa: BLE001 — queue-worker boundary (AGENTS.md
         # rule 10): a catch-all here keeps one bad job from killing the worker
@@ -435,135 +433,6 @@ async def queue_worker(state: AppState) -> None:
 
         finally:
             state.active_priority = 3  # IDLE
-            # Clean up: unload heavy model if queue is empty.
-            # Only unload for heavy GPU models — lightweight models
-            # (chatter) is handled by direct streaming and
-            # must not be disrupted by the queue worker.
-            if db:
-                pending = await db.get_pending_jobs()
-                if not pending and systemd:
-                    await _cleanup_idle_heavy(systemd, state)
-
-
-async def _ensure_heavy_model_serving(
-    systemd: SystemdController,
-    target_model: str,
-    state: AppState,
-) -> None:
-    """Ensure *target_model* is actually serving before a queued job streams.
-
-    The queue worker trusts ``systemd.active_heavy_model`` when deciding
-    whether a hot-swap is needed.  That record can go STALE: an external
-    stop (e.g. an ``unlock.sh`` ``systemctl isolate``) kills the service
-    while the proxy still believes it is loaded, so ``current_heavy ==
-    target_model`` skips the start and the job streams to a dead port
-    (2026-08-12 incident — llama-professional stayed down 1.5h).
-
-    When the recorded state says the target is already the active heavy
-    model, probe its port: a dead port means the record is stale, so the
-    model is treated as stopped and the hot-swap/start path runs.
-    Lightweight models are never probed or swapped (unchanged behavior).
-    """
-    if target_model not in HEAVY_MODELS:
-        return
-    current_heavy = systemd.active_heavy_model
-    needed_port = await systemd.get_port(target_model)
-
-    if current_heavy == target_model and not await systemd.probe_model_port(
-        needed_port,
-    ):
-        logger.warning(
-            "Recorded heavy model '%s' is not serving on port %d — "
-            "treating it as stopped and re-starting",
-            target_model, needed_port,
-        )
-        current_heavy = None
-
-    if current_heavy != target_model:
-        logger.info("Hot-swapping GPU from %s to %s", current_heavy, target_model)
-        await systemd.hot_swap(
-            from_domain=current_heavy or "",
-            to_domain=target_model,
-        )
-        state.active_heavy_model = target_model
-
-
-async def _cleanup_idle_heavy(
-    systemd: SystemdController,
-    state: AppState,
-) -> None:
-    """
-    Idle-queue cleanup for heavy GPU models.
-
-    Professional is the resident default; when it is active we keep it
-    loaded to avoid 30–120 second cold starts on the next default request.
-    Specialists are unloaded normally.  If the controller has lost track of
-    an externally started Professional, we reconcile by probing systemd and
-    keep it resident.  Fail-safe: any probe error skips destructive cleanup.
-    """
-    active = systemd.active_heavy_model
-    if active is None:
-        try:
-            if await systemd.is_active("professional"):
-                active = "professional"
-                systemd.active_heavy_model = active
-        except OSError:
-            logger.warning(
-                "Failed to probe professional service during idle cleanup; "
-                "skipping destructive unload as a fail-safe"
-            )
-            return
-
-    if active == "professional":
-        logger.info("Queue empty — Professional remains resident")
-        state.active_heavy_model = "professional"
-        return
-
-    await systemd.unload_all_heavy()
-    state.active_heavy_model = None
-
-
-# ---------------------------------------------------------------------------
-# ZRAM keepalive worker — pings core models to prevent swap-out
-# ---------------------------------------------------------------------------
-
-async def zram_keepalive_worker(state: AppState) -> None:
-    """
-    Periodically pings core CPU-resident models (frontdesk, chatter)
-    to prevent Linux from swapping them out of RAM to ZRAM.
-
-    Runs every 240 seconds (4 minutes).
-    """
-    core_domains = ["frontdesk", "chatter"]
-    systemd = state.systemd
-
-    if systemd is None:
-        logger.warning("ZRAM keepalive: no SystemdController available")
-        return
-
-    logger.info("ZRAM keepalive worker started (domains=%s)", core_domains)
-
-    while True:
-        await asyncio.sleep(240)  # 4 minutes
-        async with httpx.AsyncClient() as client:
-            for domain in core_domains:
-                try:
-                    # Use the completions endpoint with a minimal no-op prompt
-                    # to trigger a cache access, keeping pages warm in RAM
-                    port = await systemd.get_port(domain)
-                    await client.post(
-                        f"http://127.0.0.1:{port}/completion",
-                        json={
-                            "prompt": "[SYSTEM_KEEPALIVE]",
-                            "max_tokens": 0,
-                            "cache_prompt": False,
-                            "thinking_budget_tokens": 0,
-                        },
-                        timeout=2.0,
-                    )
-                    logger.debug("ZRAM keepalive pinged %s on port %d", domain, port)
-                except (httpx.HTTPError, OSError, ValueError):
-                    logger.debug("ZRAM keepalive ping failed for %s (non-critical)", domain)
 
 
 # ---------------------------------------------------------------------------
@@ -572,10 +441,16 @@ async def zram_keepalive_worker(state: AppState) -> None:
 
 async def _restore_pending_jobs(state: AppState) -> None:
     """
-    At startup, scan the database for jobs that were interrupted by a
-    previous crash (state = 'queued' or 'active') and log them.
+    At startup, read jobs left in 'queued' or 'active' state by a previous
+    crash and log them. This function only reads and logs: it does not
+    requeue, reset or process any job.
 
-    The queue worker will pick them up naturally on its next poll.
+    Whether the queue worker later claims them depends on their state. Its
+    ``dequeue_next`` selects only jobs with ``state = 'queued'`` (and
+    ``priority <= active_priority``) and marks them ``'active'``, so jobs
+    left 'queued' are claimed on the worker's next poll. Jobs left 'active'
+    are not selected by ``dequeue_next`` and stay stuck unless another path
+    requeues them.
     """
     db = state.database
     if db is None:

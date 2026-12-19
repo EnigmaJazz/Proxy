@@ -1,16 +1,15 @@
 """
 hardware.py - Hardware governor, thermal monitor & VRAM manager.
 
-Merges the original hardware.py thermal telemetry with warden.py GPU
-workload isolation logic into a single async module.  All I/O is
-non-blocking and compatible with uvloop.
+Merges the original hardware.py thermal telemetry with the warden.py
+headless check into a single async module.  All I/O is non-blocking and
+compatible with uvloop.
 
 Responsibilities:
 - CPU / GPU / RAM temperature readout (synchronous sensors are fast)
 - Async VRAM queries via rocm-smi subprocess
 - Async thermal monitor background task with Prometheus metrics
 - Emergency shutdown on critical thermal thresholds
-- GPU workload isolation (headless detection, VRAM pinning via LACT)
 - Predictive cooling IPC writes (low-level — called by cooling.py)
 - Notifications: Wayland (libnotify), Telegram, Bash (ar-notify)
 
@@ -23,7 +22,6 @@ Usage::
     hw = HardwareGovernor()
     temps = hw.get_gpu_temps()
     await hw.verify_vram_availability(8000)
-    await hw.arm_gpu_for_inference("professional", 8084)
 
 Maintainers: James Stansfield
 """
@@ -47,10 +45,7 @@ from constants import (
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
     SENSOR_INTERVAL,
-    PROFESSIONAL_RESIDENT_CHECK_S,
-    GPU_BUSY_VRAM_GB,
     _machine,
-    _KINVER_HOME,
     metric_cpu_temp,
     metric_gpu_edge_temp,
     metric_gpu_junc_temp,
@@ -421,7 +416,7 @@ def is_system_headless() -> bool:
     """
     Detect whether the system is running a graphical session (KDE Wayland,
     GNOME, Sway, Xorg).  Returns True if NO graphical process is found
-    (i.e. safe to pin VRAM aggressively).
+    (i.e. the VRAM has no graphical headroom to preserve).
 
     Checks for known graphical compositors via pgrep.
     """
@@ -443,148 +438,6 @@ def is_system_headless() -> bool:
 
     logger.debug("No graphical process detected — system is headless")
     return True
-
-
-# ---------------------------------------------------------------------------
-# GPU workload isolation (merged from warden.py — now async)
-# ---------------------------------------------------------------------------
-
-# Shared environment file written by arm_gpu_for_inference for llama.cpp
-SHARED_ENV_FILE: str = _machine(
-    "SHARED_ENV_FILE",
-    os.path.join(_KINVER_HOME, "gpu_state.env"),
-)
-
-
-async def arm_gpu_for_inference(
-    target_service: str,
-    target_port: int,
-    systemd: Optional[SystemdController] = None,  # injected to avoid import cycles
-) -> None:
-    """
-    Prepare the physical GPU for optimal inference by:
-    1. Pinning VRAM clocks via LACT (Headless_Pinned profile)
-    2. Injecting backend-specific environment variables (ROCm / Vulkan)
-    3. Restarting the target model service
-    4. Waiting for port readiness
-
-    Aborts silently if a graphical session (Wayland/Xorg) is active to
-    prevent display crashes.
-
-    Parameters
-    ----------
-    target_service : str
-        The systemd service name (e.g. ``"llama-professional"``).
-    target_port : int
-        The TCP port the model will listen on.
-    systemd : SystemdController or None
-        If provided, used for restart + health probe.  If None, a
-        temporary controller is created.
-    """
-    # Abort if Wayland/Xorg is active — pinning VRAM would crash the display
-    if not await asyncio.to_thread(is_system_headless):
-        logger.info("Graphical session active — skipping GPU arm (safe mode)")
-        return
-
-    # Detect backend (ROCm vs Vulkan) from the service unit file
-    backend = await _detect_backend(target_service)
-    logger.info("Arming GPU for %s via %s", target_service, backend.upper())
-
-    try:
-        # 1. Lock VRAM clocks via LACT CLI
-        proc = await asyncio.create_subprocess_exec(
-            "sudo", "lact", "cli", "profile", "set", "Headless_Pinned",
-        )
-        await proc.communicate()
-        if proc.returncode != 0:
-            logger.warning("LACT profile set returned non-zero: %d", proc.returncode)
-        else:
-            logger.info("VRAM pinned via LACT (Headless_Pinned profile)")
-
-        # Brief delay for clocks to stabilise
-        await asyncio.sleep(0.2)
-
-        # 2. Inject optimal backend environment variables
-        os.makedirs(os.path.dirname(SHARED_ENV_FILE), exist_ok=True)
-        if backend == "rocm":
-            env_config = "PAL_ALWAYS_RESIDENT=1\nHSA_ENABLE_SDMA=0\n"
-        elif backend == "vulkan":
-            env_config = (
-                "VK_ICD_FILENAMES="
-                "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json\n"
-            )
-        else:
-            env_config = ""
-
-        if env_config:
-            proc = await asyncio.create_subprocess_exec(
-                "sudo", "tee", SHARED_ENV_FILE,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await proc.communicate(input=env_config.encode())
-            logger.info("Backend env written to %s", SHARED_ENV_FILE)
-
-        # 3. Restart the target service and wait for readiness
-        if systemd is not None:
-            await systemd.restart_service(
-                target_service.replace("llama-", "")
-            )
-            await systemd.wait_for_ready(target_port)
-        else:
-            # Fallback: direct restart
-            proc = await asyncio.create_subprocess_exec(
-                "systemctl", "restart", target_service,
-            )
-            await proc.communicate()
-            # Wait for port with a simple health check
-            await _wait_for_port(target_port)
-
-    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-        logger.error("Failed to arm GPU: %s", exc)
-
-
-async def _detect_backend(target_service: str) -> str:
-    """
-    Read a systemd unit file to determine whether it uses Vulkan or ROCm.
-    Defaults to ``"rocm"`` if the file cannot be read.
-    """
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "systemctl", "cat", target_service,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        stdout, _ = await proc.communicate()
-        if proc.returncode == 0 and stdout:
-            content = stdout.decode().lower()
-            if "vulkan" in content:
-                return "vulkan"
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    return "rocm"
-
-
-async def _wait_for_port(port: int, timeout: float = 30.0) -> None:
-    """
-    Simple TCP connect loop to wait for a port to become available.
-    Used as a fallback when SystemdController is not provided.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection("127.0.0.1", port),
-                timeout=1.0,
-            )
-            writer.close()
-            await writer.wait_closed()
-            logger.info("Port %d is active", port)
-            return
-        except (OSError, TimeoutError):
-            await asyncio.sleep(0.5)
-    logger.warning("Port %d did not become ready within %.1fs", port, timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -721,9 +574,6 @@ async def thermal_monitor_task(
     3. Updates Prometheus metrics.
     4. Triggers emergency system shutdown if any zone exceeds its
        critical limit.
-    5. Keeps the professional model resident on the GPU when it is free
-       (see ``systemd.ensure_professional_resident`` — checked every
-       ``PROFESSIONAL_RESIDENT_CHECK_S`` seconds).
 
     Runs forever until cancelled.  Designed to be spawned as an
     ``asyncio.Task`` during proxy startup.
@@ -735,11 +585,10 @@ async def thermal_monitor_task(
     interval : float
         Seconds between sensor polls (default from constants.SENSOR_INTERVAL).
     systemd : Optional[SystemdController]
-        Model service manager used for professional residency; ``None``
-        disables residency (tests, headless runs without systemd).
+        Accepted for call-site compatibility; no longer used. The proxy
+        never manages a model service.
     """
     cooldown_until: dict[str, float] = {}  # per-zone cooldown after crit warning
-    last_resident_check: float = 0.0  # monotonic — last residency attempt
 
     logger.info(
         "Thermal monitor started (interval=%.1fs, limits=%s)",
@@ -770,20 +619,6 @@ async def thermal_monitor_task(
             metric_gpu_used_vram_gb.set(gpu["vram_used_gb"])
             metric_ram_used_pct.set(ram)
 
-            # ---- Professional residency (keep-warm) -------------------------
-            # ensure_professional_resident never raises (systemctl failures are
-            # logged inside), so this cannot break the monitor loop.
-            now = time.monotonic()
-            if (
-                systemd is not None
-                and now - last_resident_check >= PROFESSIONAL_RESIDENT_CHECK_S
-            ):
-                last_resident_check = now
-                logger.debug(
-                    "Professional residency check (gpu_vram_used_gb=%.1f)",
-                    state.gpu_vram_used_gb,
-                )
-                await systemd.ensure_professional_resident(state.gpu_vram_used_gb)
             # ---- Thermal threshold enforcement -------------------------------
             # Only real temperature sensors belong in the zone map. RAM usage
             # percent is NOT a temperature and must never be compared against
@@ -841,14 +676,13 @@ class HardwareGovernor:
     Convenience wrapper around the module-level hardware functions.
 
     Provides a single object that can be passed to routing / proxy code,
-    encapsulating GPU workload decisions (headless check, VRAM pinning,
-    occupancy tracking).
+    encapsulating headless detection and heavy-model occupancy tracking.
 
     Usage::
 
         hw = HardwareGovernor()
         if hw.is_headless():
-            await hw.arm_gpu("professional", 8084)
+            hw.active_heavy_model = "professional"
     """
 
     # Instance-level state
@@ -858,14 +692,6 @@ class HardwareGovernor:
     def is_headless() -> bool:
         """Check if the system is running headless (no graphical session)."""
         return is_system_headless()
-
-    async def arm_gpu(self, target_service: str, target_port: int) -> None:
-        """
-        Arm the GPU for inference and track the active heavy model.
-        Aborts safely if a graphical session is active.
-        """
-        await arm_gpu_for_inference(target_service, target_port)
-        self._active_heavy_model = target_service
 
     def is_gpu_occupied(self) -> bool:
         """

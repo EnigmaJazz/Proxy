@@ -26,23 +26,17 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent
 # ---------------------------------------------------------------------------
 # Runtime context windows — operator-declared n_ctx per model
 # ---------------------------------------------------------------------------
-# These are the TRUE caps the running llama-server processes enforce (the
-# ``-c`` value in the llama-*.service units), NOT the GGUF native context from
-# model_profiles.yaml (which may be larger, e.g. professional GGUF 262144 vs
-# server 65536). Context governance uses these so the input-budget snip is
-# grounded in the real runtime limit.
+# One PolyStrata server serves every task type. Every key shares the same
+# 131,072-token runtime budget; context governance snips below that cap so
+# the input leaves room for the answer. These are runtime budgets, not GGUF
+# native context sizes.
 RUNTIME_CONTEXT_WINDOWS: dict[str, int] = {
-    "frontdesk": 12_288,
-    "chatter": 32_768,
-    # 118784 since the 2026-10-09 Nail IQ4_XS swap (zzz-nail.conf drop-in,
-    # -c 118784) — the snip budget must sit under the live -c or long
-    # prompts overflow at the server instead of being snipped.
-    "professional": 118_784,
-    "scholar": 32_768,
-    "creative": 32_768,
-    "architect": 32_768,
-    # The Qwen3.8 cutover aligns the coder's -c with the professional.
-    "coder": 65_536,
+    "chatter": 131_072,
+    "professional": 131_072,
+    "scholar": 131_072,
+    "creative": 131_072,
+    "architect": 131_072,
+    "coder": 131_072,
 }
 
 # ---------------------------------------------------------------------------
@@ -134,6 +128,18 @@ FRONTEND_KEYS: dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
+# Single PolyStrata server (S1) — one host, port, URL and upstream model name.
+# Every task type uses this server; classification is deterministic and local.
+# ---------------------------------------------------------------------------
+POLYSTRATA_HOST: str = "127.0.0.1"
+POLYSTRATA_PORT: int = 18600
+POLYSTRATA_BASE_URL: str = "http://127.0.0.1:18600/v1"
+POLYSTRATA_MODEL: str = "qwen4-35b-a3b-ud-iq4_xs"
+POLYSTRATA_HEALTH_URL: str = "http://127.0.0.1:18600/health"
+# PolyStrata refuses more than four stop sequences in a chat payload.
+MAX_STOP_SEQUENCES: int = 4
+
+# ---------------------------------------------------------------------------
 # Llama.cpp model endpoints — FALLBACK ONLY
 #
 #   These hard-coded URLs are a LAST-RESORT fallback for ``llm.py``.
@@ -147,31 +153,29 @@ FRONTEND_KEYS: dict[str, str] = {
 #     3. ``LLAMA_ENDPOINTS`` (this dict, hard-coded fallback)
 #
 #   The endpoints below serve as:
-#     - Documentation of the intended port layout
-#     - A fallback if systemd port resolution fails (port=0)
+#     - Documentation of the one PolyStrata server
+#     - A fallback if port resolution fails (port=0)
 #     - An auditable reference without access to a running machine
 #
 #   The "cloud" entry has no systemd unit, so it is always used directly.
 # ---------------------------------------------------------------------------
 
 LLAMA_ENDPOINTS: dict[str, str] = {
-    # Tier 1 — lightweight always-on models
-    "frontdesk":    "http://127.0.0.1:8081/v1/chat/completions",
-    "chatter":      "http://127.0.0.1:8083/v1/chat/completions",
-    # Tier 2 — heavy GPU models
-    "professional": "http://127.0.0.1:8084/v1/chat/completions",
-    "scholar":      "http://127.0.0.1:8086/v1/chat/completions",
-    "creative":     "http://127.0.0.1:8087/v1/chat/completions",
-    "architect":    "http://127.0.0.1:8088/v1/chat/completions",
-    "coder":        "http://127.0.0.1:8089/v1/chat/completions",
+    # Every large-model key uses the same PolyStrata server.
+    "chatter":      POLYSTRATA_BASE_URL + "/chat/completions",
+    "professional": POLYSTRATA_BASE_URL + "/chat/completions",
+    "scholar":      POLYSTRATA_BASE_URL + "/chat/completions",
+    "creative":     POLYSTRATA_BASE_URL + "/chat/completions",
+    "architect":    POLYSTRATA_BASE_URL + "/chat/completions",
+    "coder":        POLYSTRATA_BASE_URL + "/chat/completions",
     # Cloud failover
     "cloud":        "https://openrouter.ai/api/v1/chat/completions",
 }
 
 # All client-pickable model keys. Derived from LLAMA_ENDPOINTS (excluding
 # "cloud" which has no local systemd unit). Used by routes.py to validate
-# client-named model requests before overriding the frontdesk-classified
-# route (R19 client-named-model override).
+# client-named model requests before overriding the deterministically
+# classified route (R19 client-named-model override).
 ALL_MODEL_KEYS: tuple[str, ...] = tuple(
     key for key in LLAMA_ENDPOINTS if key != "cloud"
 )
@@ -491,12 +495,10 @@ TOOL_KEYWORDS: frozenset[str] = frozenset({
     "run command", "execute",
 })
 
-# Safety-net keywords that force a CHAT classification to CODE.  The 2B
-# frontdesk sometimes misses explicit coding requests (e.g. "write a
-# python script") even though the prompt defines CODE; this deterministic
-# layer catches the common code-writing phrasings.  Over-detection is safe:
-# CODE and CHAT both route to Professional — the difference is the
-# coding-decision gate, the code profile, and the triage message.
+# Keywords that indicate a coding request for the deterministic classifier.
+# Bare "cron" is deliberately excluded: scheduled jobs are background work,
+# not code.  Over-detection is bounded: CODE and CHAT both route to
+# Professional; the difference is the coding gate and the code profile.
 CODE_KEYWORDS: frozenset[str] = frozenset({
     # Code-writing verbs
     "write a script", "write a python", "write python", "write a program",
@@ -507,10 +509,10 @@ CODE_KEYWORDS: frozenset[str] = frozenset({
     "write a wrapper", "wrapper script", "script to", "monitor and time",
     "time requests",
     # Conversational references to an existing script + automation intent
-    # (the 2B misses these without explicit "write a" verbs):
+    # (a bare keyword net misses these without explicit "write a" verbs):
     "the script", "my script", "this script", "that script",
     "script run", "make the script", "check for update script",
-    "run automatically", "automatically on login", "on login", "cron",
+    "run automatically", "automatically on login", "on login",
     "implement a", "implement the", "refactor", "refactoring",
     "debug", "debugging", "compile", "lint", "code review",
     "review this code", "review the code",
@@ -530,31 +532,16 @@ CODE_KEYWORDS: frozenset[str] = frozenset({
     "function that", "function called", "class called", "class that",
     "method that", "function returns", "function takes",
     "python code that", "code that",
-    # Add/edit verbs (the 2B and the original list both missed "add a
+    # Add/edit verbs (a verb-only net misses "add a
     # function to utils.py that parses JSON" — "parses json" ≠ "parse json"):
     "add a function", "add a class", "add a method", "add function",
     "add a new function", "add a helper", "add a utility",
     "parses json", "parsing json",
 })
 
-# Keywords that force ``is_factual`` for obvious factual phrasings.  The 2B
-# frontdesk's is_factual is unreliable (it marked "what is the capital of
-# france" as non-factual), which starves the semantic cache.  This net makes
-# the cache actually populate and serve repeat factual questions without
-# waking the GPU.
-# Safety-net keywords that force a CHAT classification to SCHOLAR.  The 2B
-# frontdesk misses deep-research phrasings ("compare transformer
-# architectures BERT vs GPT vs T5" came back CHAT), and SCHOLAR routes to
-# a DIFFERENT model (scholar, port 8086) — unlike CHAT/TOOL/CODE which all
-# collapse onto professional.  This net is the only thing standing between
-# a research request and the wrong specialist, so it must be aggressive.
-# Over-detection risk is bounded: a plain chat query rarely contains both
-# a comparison verb AND a technical/abstract noun.
-# VERB/phrase-driven only.  Bare technical nouns ("model", "architecture",
-# "approach", "framework", "method") are deliberately excluded: they appear
-# in ordinary chat ("what model of laptop should I buy") and would misroute
-# plain conversation to the heavy scholar model.  The comparison/research
-# verbs are rare enough in casual chat that over-detection stays bounded.
+# Keywords that mark a deep-research request for the SCHOLAR specialist.
+# VERB/phrase-driven only: bare technical nouns ("model", "architecture",
+# "approach") occur in ordinary chat and must not misroute it.
 SCHOLAR_KEYWORDS: frozenset[str] = frozenset({
     # Comparison / analysis verbs
     "compare", "comparison", "versus", " vs ", "analyze", "analysis",
@@ -579,6 +566,54 @@ FACTUAL_KEYWORDS: frozenset[str] = frozenset({
 })
 
 # ---------------------------------------------------------------------------
+# Deterministic classifier markers and keyword sets
+#
+# These are matched with compiled word-boundary regexes on the cleaned latest
+# user turn. Background markers are checked BEFORE intent scoring so a cron
+# or compaction prompt can never fire the coding gate.
+# ---------------------------------------------------------------------------
+
+DREAM_V2_MARKERS: frozenset[str] = frozenset({
+    "you are running dream",
+    "review the complete conversation history range below",
+    "update existing memory",
+})
+
+COMPACTION_MARKERS: frozenset[str] = frozenset({
+    "create a compact replacement checkpoint",
+    "[archived context summary]",
+})
+
+SCHEDULED_CRON_MARKERS: frozenset[str] = frozenset({
+    "scheduled cron job triggered",
+    "execute this scheduled cron job now",
+})
+
+ARCHITECT_KEYWORDS: frozenset[str] = frozenset({
+    "microservice architecture", "distributed architecture",
+    "system design", "scalability", "design a microservice",
+    "plan the refactoring of a monolith", "refactoring of a monolith",
+    "architecture design", "technical architecture", "architecture rfc",
+    "high-level design", "service decomposition",
+})
+
+CREATIVE_KEYWORDS: frozenset[str] = frozenset({
+    "short story", "poem", "poetry", "screenplay", "creative writing",
+    "fictional", "haiku", "limerick", "write a story", "compose a song",
+})
+
+PROFESSIONAL_KEYWORDS: frozenset[str] = frozenset({
+    "project proposal", "technical spec", "technical specification",
+    "rfc", "cover letter", "executive summary", "draft an email",
+    "business plan", "project plan", "formal report",
+})
+
+CODING_VERBS: frozenset[str] = frozenset({
+    "write", "create", "fix", "debug", "refactor", "implement", "edit",
+    "modify", "parse", "compile", "generate", "add",
+})
+
+# ---------------------------------------------------------------------------
 # ROUTE_MAP: classified intent → local model endpoint key
 #
 #   CHAT      → professional (35B MoE)
@@ -590,8 +625,8 @@ FACTUAL_KEYWORDS: frozenset[str] = frozenset({
 #   CREATIVE  → creative (long-form creative writing)
 #   ARCHITECT → architect (complex multi-stage planning)
 #
-#   Lane B (IDE passthrough) ALWAYS goes to professional regardless
-#   of intent — the frontdesk is bypassed entirely.
+#   Lane B (IDE passthrough) ALWAYS goes to professional regardless of intent.
+#   DREAM is background work and also goes to professional.
 # ---------------------------------------------------------------------------
 ROUTE_MAP: dict[str, str] = {
     "CHAT":         "professional",
@@ -602,23 +637,19 @@ ROUTE_MAP: dict[str, str] = {
     "PROFESSIONAL": "professional",
     "CREATIVE":     "creative",
     "ARCHITECT":    "architect",
+    "DREAM":        "professional",  # background consolidation / compaction
 }
 
 # Heavy GPU models (require VRAM allocation, can't be quickly swapped)
 HEAVY_MODELS: set[str] = {"professional", "coder", "creative", "scholar", "architect"}
 
 # CPU-only models (always resident, never hot-swapped)
-CPU_MODELS: set[str] = {"frontdesk"}
-
-# Heavy model keys that may need cold-starting before streaming (includes
-# the always-on Chatter model, so it is a superset of HEAVY_MODELS).
-_HEAVY_MODEL_KEYS: set[str] = {"professional", "coder", "creative", "scholar", "architect", "chatter"}
+CPU_MODELS: set[str] = set()
 
 # Human-readable model labels for user-facing triage/status messages.
 # Single source of truth shared by _build_triage_message and the
 # cold-start feedback in the streaming path.
 MODEL_LABELS: dict[str, str] = {
-    "frontdesk":    "Front Desk (2B classifier)",
     "chatter":      "Chatter (9B fast chat)",
     "professional": "Professional (35B MoE)",
     "coder":        "Coder (27B Dense)",
@@ -684,20 +715,10 @@ OPENAI_FORWARD_FIELDS: tuple[str, ...] = (
     "top_logprobs",
     "n",
     "logprobs",
-)
-
-# R17 parameter-authority field set.  When the proxy owns the model pick
-# (auto-routed or dream/soul fast-path), these fields are sourced from the
-# model profile instead of the client request.
-R11_AUTHORITY_FIELDS: tuple[str, ...] = (
-    "temperature",
-    "top_p",
-    "max_tokens",
-    "thinking_budget_tokens",
-    "seed",
-    "top_logprobs",
-    "response_format",
-    "n",
+    "top_k",
+    "min_p",
+    "repetition_penalty",
+    "reasoning_effort",
 )
 
 # Retry / timeout settings for LLM HTTP calls
@@ -713,21 +734,8 @@ REQUEST_TIMEOUT: float = 300.0  # 5 minutes for long generations
 # Thermal monitor polling interval (seconds)
 SENSOR_INTERVAL: float = 3.0
 
-# ---------------------------------------------------------------------------
-# Professional model residency (keep-warm)
-#
-# The proxy keeps the professional model (35B MoE) LOADED on the 12 GB
-# GPU whenever the GPU is not serving another heavy model and not busy with
-# other heavy work (e.g. gaming/rendering), eliminating cold-start latency for
-# the most common route.  The thermal monitor drives the check cadence.
-# ---------------------------------------------------------------------------
-PROFESSIONAL_RESIDENT_ENABLED: bool = True     # kill toggle for residency
-PROFESSIONAL_RESIDENT_CHECK_S: float = 60.0    # how often the monitor checks
-# vram_used_gb >= this → GPU busy with OTHER work, so professional is not
-# (re)loaded on top of it.  An idle desktop holds about 0.6 GB; professional
-# itself fills most of the card, so a resident professional also reads as
-# busy, which is harmless (the check only gates a load).  The old 22.0 could
-# never be reached on the 12 GB card (2026-10-08 freeze).
+# Retained for the thermal-monitor test suite; the proxy no longer uses a
+# VRAM-busy threshold to load or reload a model service.
 GPU_BUSY_VRAM_GB: float = 3.0
 
 # ---------------------------------------------------------------------------
@@ -743,6 +751,12 @@ IMAGE_DOWNSCALE_MAX_LONG_SIDE: int = 2048      # px — long-side cap for the vi
 IMAGE_DOWNSCALE_JPEG_QUALITY: int = 85         # re-encode quality
 IMAGE_DOWNSCALE_MAX_FETCH_BYTES: int = 10 * 1024 * 1024  # remote fetch cap (10 MiB)
 IMAGE_DOWNSCALE_FETCH_TIMEOUT: float = 5.0     # seconds for a remote image fetch
+
+# ---------------------------------------------------------------------------
+# Picture support (S5)
+# ---------------------------------------------------------------------------
+VISION_ENABLED: bool = True   # when false, a picture request gets a 400
+PICTURE_TOKEN_COST: int = 300  # token cost of one picture in the context check
 
 # TCP health-check timeout (seconds)
 TCP_TIMEOUT: float = 5.0

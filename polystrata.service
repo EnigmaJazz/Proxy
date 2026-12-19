@@ -1,0 +1,25 @@
+[Unit]
+Description=PolyStrata large-model server (Qwen4-35B-A3B)
+After=network.target
+Conflicts=llama-professional.service llama-architect.service llama-chatter.service llama-coder.service llama-creative.service llama-scholar.service
+
+# Machine-specific deployment template. Copy to
+# /etc/systemd/system/polystrata.service and replace the __PLACEHOLDER__
+# values with your machine's paths (see ai-proxy.service for the same style).
+# Bind loopback only. After start, verify with ss -ltnp that the listener is 127.0.0.1:18600.
+[Service]
+Type=simple
+User=__PROXY_USER__
+Group=__PROXY_USER__
+WorkingDirectory=__POLYSTRATA_ROOT__/app/terminal
+ExecStart=__POLYSTRATA_ROOT__/app/terminal/.venv/bin/python __POLYSTRATA_ROOT__/app/terminal/serve/server.py --engine strata --config __POLYSTRATA_ROOT__/app/terminal/strata-qwen4-ud-iq4_xs.json --host 127.0.0.1 --port 18600
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1
+IPAddressAllow=::1
+Restart=always
+RestartSec=10
+TimeoutStopSec=60
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

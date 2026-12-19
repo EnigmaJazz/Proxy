@@ -531,6 +531,6 @@ if os.environ.get("OPENCODE_BACKEND") not in (None, "secure"):
 #:
 #: ``SecureBackend`` is STATELESS (session/request state lives in the
 #: caller's dicts and per-request httpx clients), so this module-level
-#: service reference carries no mutable state — the same class of exception
-#: the prompt-priming registry carve-out documents for ``prompt_cache.py``.
+#: service reference carries no mutable state — an accepted project
+#: exception for stateless module-level service references.
 BACKEND: OpenCodeBackend = SecureBackend()

@@ -15,34 +15,47 @@ import pytest
 import pytest_asyncio
 
 import proxy
-from profile_loader import ModelProfileTable
-from tests.conftest import _NoOpDatabase
+from profile_loader import SAMPLING_FIELDS, SamplingTable
+from tests.conftest import as_open, _NoOpDatabase
 
 
-def _make_profile_table() -> ModelProfileTable:
-    """Professional rows in both buckets so R17 resolves for each path.
+DREAM_V2_PROMPT = (
+    "You are running Dream. Review the complete Conversation History range "
+    "below and update existing memory."
+)
 
-    The code bucket (ARCHITECT) and chat bucket (CHAT) carry distinct
-    temperatures so tests can tell which branch resolved.
+_OFF_SAMPLING: dict[str, float] = {
+    "temperature": 0.7, "top_p": 1.0, "top_k": 20, "min_p": 0.0,
+    "presence_penalty": 1.5, "repetition_penalty": 1.0,
+}
+_THINKING_SAMPLING: dict[str, float] = {
+    "temperature": 0.2, "top_p": 1.0, "top_k": 20, "min_p": 0.0,
+    "presence_penalty": 0.0, "repetition_penalty": 1.0,
+}
+
+
+def _make_profile_table() -> SamplingTable:
+    """Build the six-field rows these tests need.
+
+    Assertions changed: the dream path now resolves one effective mode
+    (``DREAM`` → ``low``) from a mode table, not an (intent, model) profile.
+    The low row keeps 0.2/1.0 so the dream and chat branches remain
+    distinguishable; max_tokens and thinking_budget_tokens are no longer
+    profile-supplied.
     """
-    return ModelProfileTable([
-        {
-            "model": "professional",
-            "intent": "code",
-            "temperature": 0.2,
-            "top_p": 1.0,
-            "max_tokens": 4096,
-            "thinking_budget_tokens": 4096,
+    return SamplingTable(
+        modes={
+            "off": dict(_OFF_SAMPLING),
+            "low": dict(_THINKING_SAMPLING),
+            "high": dict(_THINKING_SAMPLING),
         },
-        {
-            "model": "professional",
-            "intent": "chat",
-            "temperature": 0.7,
-            "top_p": 1.0,
-            "max_tokens": 4096,
-            "thinking_budget_tokens": 0,
+        task_modes={
+            "CHAT": "off", "TOOL": "low", "CODE": "high", "IMAGE": "low",
+            "PROFESSIONAL": "low", "SCHOLAR": "high", "CREATIVE": "off",
+            "ARCHITECT": "high", "DREAM": "low", "RECLASSIFIER": "off",
+            "CODING_GATE": "off", "LANE_B": "high",
         },
-    ])
+    )
 
 
 class _StreamCapture:
@@ -83,10 +96,9 @@ async def dream_client() -> Any:
     proxy.app.state.systemd = _NoOpSystemd()
     proxy.app.state.cooler = _NoOpCooling()
     proxy.app.state.hardware = None
-    proxy.app.state.active_heavy_model = None
     proxy.app.state.active_priority = 3
     proxy.app.state.requests_served = 0
-    proxy.app.state.model_profiles = _make_profile_table()
+    proxy.app.state.sampling_table = _make_profile_table()
 
     transport = httpx.ASGITransport(app=proxy.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -120,7 +132,7 @@ def _params_replaced(events: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]
 async def test_dream_routes_to_professional_code_profile(dream_client: Any) -> None:
     """A dream request takes the dream fast-path and applies the code profile."""
     capture = _StreamCapture()
-    with patch("routes.stream_llm", new=capture), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -136,6 +148,7 @@ async def test_dream_routes_to_professional_code_profile(dream_client: Any) -> N
     assert resp.status_code == 200
     params = _params_replaced(_parse_sse_events(resp.text))
     assert params["model"] == "professional"
+    assert params["mode"] == "low"
     assert params["values"]["temperature"] == 0.2
 
     assert capture.payload is not None
@@ -146,16 +159,14 @@ async def test_dream_routes_to_professional_code_profile(dream_client: Any) -> N
 async def test_dream_params_replaced_only_lists_applied_fields(
     dream_client: Any,
 ) -> None:
-    """The params_replaced event must not advertise profile fields the
-    dream payload never forwards (top_p is resolved but not sent).
+    """The event now lists exactly the six sampling fields the mode supplied.
 
-    Regression: the event reported every key from the resolved profile
-    (``replaced_fields = list(entry.values.keys())``), so it claimed
-    top_p/seed/response_format were applied when the payload only
-    carried temperature, max_tokens, and thinking_budget_tokens.
+    Assertion changed: profile fields (max_tokens, thinking_budget_tokens)
+    are gone, and all six mode fields are forwarded, so the old subset
+    check no longer describes the event. The event also names the mode.
     """
     capture = _StreamCapture()
-    with patch("routes.stream_llm", new=capture), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -170,17 +181,15 @@ async def test_dream_params_replaced_only_lists_applied_fields(
 
     assert resp.status_code == 200
     params = _params_replaced(_parse_sse_events(resp.text))
-    assert set(params["replaced"]) == {
-        "temperature",
-        "max_tokens",
-        "thinking_budget_tokens",
-    }
-    assert "top_p" not in params["replaced"]
+    assert set(params["replaced"]) == set(SAMPLING_FIELDS)
+    assert params["mode"] == "low"
+    assert "max_tokens" not in params["replaced"]
+    assert "thinking_budget_tokens" not in params["replaced"]
 
 
 @pytest.mark.asyncio
 async def test_non_dream_chat_uses_chat_profile(dream_client: Any) -> None:
-    """A normal request goes through the frontdesk path, not the dream one."""
+    """A normal request goes through the classifier path, not the dream one."""
     capture = _StreamCapture()
     classification = {
         "is_valid": True,
@@ -191,8 +200,8 @@ async def test_non_dream_chat_uses_chat_profile(dream_client: Any) -> None:
         "is_factual": False,
         "tools_required": False,
     }
-    with patch("routes.stream_llm", new=capture), \
-         patch("routes.classify_with_frontdesk", new=AsyncMock(return_value=classification)), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
+         patch("routes.classify_request", new=AsyncMock(return_value=classification)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=False)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -241,7 +250,7 @@ async def test_dream_forwards_tools_to_model(dream_client: Any) -> None:
             },
         }
     ]
-    with patch("routes.stream_llm", new=capture), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -326,7 +335,7 @@ async def test_native_tool_calls_not_double_emitted(dream_client: Any) -> None:
             }
 
     stream = _NativeToolStream()
-    with patch("routes.stream_llm", new=stream), \
+    with patch("routes.open_chat_stream", new=as_open(stream)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -441,7 +450,7 @@ async def test_dream_non_streaming_returns_json_chat_completion(
             }
 
     stream = _ToolAndContentStream()
-    with patch("routes.stream_llm", new=stream), \
+    with patch("routes.open_chat_stream", new=as_open(stream)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -484,7 +493,7 @@ async def test_stream_omitted_returns_json_chat_completion(
     path fires without an explicit ``stream: false``.
     """
     capture = _StreamCapture()
-    with patch("routes.stream_llm", new=capture), \
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
          patch("routes.is_dream_process", new=AsyncMock(return_value=True)):
         resp = await dream_client.post(
             "/v1/chat/completions",
@@ -500,4 +509,37 @@ async def test_stream_omitted_returns_json_chat_completion(
     body = resp.json()
     assert body["object"] == "chat.completion"
     assert body["choices"][0]["message"]["role"] == "assistant"
+
+
+@pytest.mark.asyncio
+async def test_dream_v2_prompt_routes_dream_and_skips_gate(
+    dream_client: Any,
+) -> None:
+    """A full Dream v2 prompt is detected locally and bypasses both the
+    classifier and the coding gate; the job is enqueued at background
+    priority with intent DREAM."""
+    capture = _StreamCapture()
+    db = _RecordingDatabase()
+    proxy.app.state.database = db
+
+    classifier = AsyncMock(side_effect=AssertionError("classifier must be skipped"))
+    gate = AsyncMock(return_value=None)
+    with patch("routes.open_chat_stream", new=as_open(capture)), \
+         patch("routes.classify_request", new=classifier), \
+         patch("routes._apply_coding_decision_gate", new=gate):
+        resp = await dream_client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": DREAM_V2_PROMPT}],
+                "stream": True,
+            },
+        )
+
+    assert resp.status_code == 200
+    classifier.assert_not_called()
+    gate.assert_not_awaited()
+    assert db.last_enqueue is not None
+    assert db.last_enqueue["intent"] == "DREAM"
+    assert db.last_enqueue["priority"] == 3
 

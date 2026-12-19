@@ -239,7 +239,8 @@ class CoolingStateMachine:
         """
         Determine the cooling hardware path for a given model key.
 
-        - CPU-only models (frontdesk): ``"cpu"``
+        - CPU-only models: none in the single-server design. ``"cpu"`` is
+          returned only when a caller requests it explicitly.
         - Hybrid models (architect, coder, creative, professional, scholar):
           ``"hybrid"`` — these models use partial CPU offloading alongside
           GPU compute and benefit from full-system cooling on both channels.
@@ -249,14 +250,14 @@ class CoolingStateMachine:
         Parameters
         ----------
         model_key : str
-            The key from ``LLAMA_ENDPOINTS`` (e.g. ``"professional"``, ``"frontdesk"``).
+            The key from ``LLAMA_ENDPOINTS`` (e.g. ``"professional"``, ``"scholar"``).
 
         Returns
         -------
         str
             ``"cpu"``, ``"gpu"``, or ``"none"``.
         """
-        cpu_models = {"frontdesk"}
+        cpu_models: set[str] = set()
         hybrid_models = {"architect", "coder", "creative", "professional", "scholar"}
         if model_key in cpu_models:
             return "cpu"

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import json
 import re
 import sqlite3
@@ -33,19 +34,20 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Optional
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import StreamingResponse, JSONResponse
+from starlette.background import BackgroundTask
 
 from constants import (
-    STOP_SEQS,
     OPENAI_FORWARD_FIELDS,
-    R11_AUTHORITY_FIELDS,
+    MAX_STOP_SEQUENCES,
+    VISION_ENABLED,
     ALL_MODEL_KEYS,
     BRIDGE_MODEL_KEYS,
+    POLYSTRATA_PORT,
     CODE_KEYWORDS,
     CPU_MODELS,
     FACTUAL_KEYWORDS,
     SCHOLAR_KEYWORDS,
     TOOL_KEYWORDS,
-    _HEAVY_MODEL_KEYS,
     MODEL_LABELS,
     OPENCODE_AGENT,
     OPENCODE_BRIDGE_DIRECTORY,
@@ -60,9 +62,14 @@ from context_governance import (
 )
 from search_enrichment import enrich_thin_search_results
 from image_downscale import downscale_images
+from profile_loader import SAMPLING_FIELDS, SamplingTable
 from llm import (
     stream_llm,
+    open_chat_stream,
     openrouter_cloud_escalation,
+    ChatStream,
+    UpstreamHTTPError,
+    UpstreamUnavailableError,
 )
 from opencode_bridge import (
     _BRIDGE_SYSTEM_PROMPT,
@@ -75,14 +82,17 @@ from routing import (
     RouteDecision,
     discriminate_caller,
     is_lane_b,
-    classify_with_frontdesk,
+    classify_request,
     evaluate_coding_task,
     resolve_route_for_lane_a,
     detect_tool_loops,
     check_semantic_cache,
     extract_project_context,
     is_dream_process,
-    reclassify_with_professional,
+    is_noise_text,
+    strip_runtime_metadata,
+    normalize_effort,
+    resolve_effective_mode,
 )
 from text_to_structured import ToolCallTextToStructured, _format_status
 
@@ -90,6 +100,33 @@ if TYPE_CHECKING:
     from proxy import AppState
 
 logger = get_logger("proxy.routes")
+
+
+def _resolve_sampling(
+    body: dict[str, Any],
+    sampling: dict[str, float],
+    client_owns_sampling: bool,
+) -> dict[str, Any]:
+    """Resolve the six sampling fields for an outbound payload.
+
+    A client-named model keeps its own values and the mode table fills only
+    absent fields, on the dream path and Lane B too. Auto requests take the
+    mode's set over any client value.
+    """
+    resolved: dict[str, Any] = {}
+    for field in SAMPLING_FIELDS:
+        client_value = body.get(field)
+        if client_owns_sampling:
+            if client_value is not None:
+                resolved[field] = client_value
+            elif field in sampling:
+                resolved[field] = sampling[field]
+        elif field in sampling:
+            resolved[field] = sampling[field]
+        elif client_value is not None:
+            resolved[field] = client_value
+    return resolved
+
 
 # ---------------------------------------------------------------------------
 # /v1/system commands (embedded in user prompts)
@@ -300,54 +337,23 @@ def _last_user_text(messages: list[dict[str, Any]]) -> str:
 def _looks_like_gibberish(text: str) -> bool:
     """True when the text has fewer than two alphabetic words — the
     profile of complete nonsense (e.g. ``asdfghjkl12345!!!@@@``).  Used as
-    a guard so the 2B frontdesk's ``is_valid=False`` cannot false-positive
+    a guard so the deterministic classifier's ``is_valid=False`` cannot false-positive
     on short-but-meaningful multi-word queries (a lone ``help`` IS
-    intercepted when the frontdesk says invalid).  The ``[role]:`` labels
+    intercepted when the classifier says invalid).  The ``[role]:`` labels
     from the context dump are stripped first so they don't count as words.
     """
     stripped = re.sub(r"\[[^\]]+\]:\s*", "", text or "")
     return len(re.findall(r"[a-zA-Z]+", stripped)) < 2
 
 
-# Keyboard-row substrings that almost never appear in real words — a
-# reliable pure-alpha keyboard-mash signature (e.g. "asdfghjkl").
-_KEYBOARD_MASH: tuple[str, ...] = ("qwerty", "asdf", "zxcv")
-
-
 def _is_deterministic_noise(text: str) -> bool:
-    """Strong, frontdesk-independent nonsense detection.
+    """Unicode-safe nonsense detection.
 
-    Fewer than two alphabetic words WITH digits or punctuation
-    (``asdfghjkl12345!!!@@@``); or a single long vowel-poor token /
-    keyboard-row mash (``asdfghjkl``, ``qwertyuiop``).  Empty input is
-    NOT noise — empty ``user_text`` occurs in legitimate background
-    requests (e.g. nanobot status/heartbeat polls whose frontdesk call
-    failed), and intercepting them with a "couldn't understand"
-    clarification pollutes the client's stored history and later feeds
-    garbage to the dream/memory-consolidation cycle.  Pure short alpha
-    tokens (``help``, ``hi``) are NOT noise either; those fall back to
-    the frontdesk's ``is_valid`` judgment.
+    Delegates to :func:`routing.is_noise_text`: genuine keyboard mash is
+    noise, while empty input, short valid replies and non-Latin text are
+    not. ``[role]:`` labels are stripped before the check.
     """
-    stripped = re.sub(r"\[[^\]]+\]:\s*", "", text or "").strip()
-    if not stripped:
-        return False  # empty → skip interception (see docstring)
-    words = re.findall(r"[a-zA-Z]+", stripped)
-    if len(words) >= 2:
-        return False
-    if re.search(r"[0-9!@#$%^&*()_+=|~`<>?{}\[\]\\/]", stripped):
-        return True
-    if words:
-        word = words[0].lower()
-        # Keyboard-row mash ("asdfghjkl", "qwertyuiop", "zxcvbnm")
-        if any(seq in word for seq in _KEYBOARD_MASH):
-            return True
-        # Long vowel-poor token (≤1 vowel in ≥6 letters) — keyboard mash
-        # like "asdfghjkl" has no natural vowel ratio.
-        if len(word) >= 6:
-            vowels = sum(1 for ch in word if ch in "aeiou")
-            if vowels <= 1:
-                return True
-    return False
+    return is_noise_text(text)
 
 
 async def _plain_completion(text: str, client_stream: bool) -> Response:
@@ -432,7 +438,7 @@ def _request_has_image(messages: list[dict[str, Any]]) -> bool:
 
     Detects typed image parts (OpenAI ``{"type": "image_url"}`` and
     Anthropic ``{"type": "image"}``) and inline base64
-    (``data:image/...``) in any user/tool content.  The frontdesk
+    (``data:image/...``) in any user/tool content.  The text
     classifier only sees flattened text, so image requests must be
     classified HERE (as IMAGE → professional) before it can misroute
     them (e.g. to CODE) from the text alone.
@@ -455,6 +461,95 @@ def _request_has_image(messages: list[dict[str, Any]]) -> bool:
                 if ptype == "text" and "data:image/" in str(part.get("text") or ""):
                     return True
     return False
+
+
+def _typed_picture_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return every typed picture part in ``messages``, in any role.
+
+    Only ``{"type": "image_url"}`` and ``{"type": "image"}`` parts count.
+    String content and ``type: "text"`` parts are ignored even when they
+    mention a data URL — mentioning an image in text is not a picture request.
+    Used for the vision switch, picture validation and the IMAGE intent
+    branch; the looser ``_request_has_image`` has no production caller.
+    """
+    parts: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in ("image_url", "image"):
+                parts.append(part)
+    return parts
+
+
+# A picture part is valid only when its URL is an image data URL or an
+# http(s) URL, and a data URL has a non-empty base64 payload. Malformed
+# pictures are rejected before any upstream call; well-formed ones pass
+# through unchanged (S5 / Glass Pipe).
+_DATA_IMAGE_URL_RE = re.compile(
+    r"^data:image/[A-Za-z0-9.+-]+;base64,\s*[A-Za-z0-9+/=][A-Za-z0-9+/=\s]*$"
+)
+_PICTURE_URL_PREFIXES: tuple[str, ...] = ("data:image/", "http://", "https://")
+_PICTURE_URL_ERROR = "Invalid picture URL: only data:image/, http:// or https:// are allowed"
+
+
+def _picture_url_scheme_is_invalid(url: str) -> bool:
+    """True when a picture URL is not an image data URL or an http(s) URL."""
+    return not url.startswith(_PICTURE_URL_PREFIXES)
+
+
+def _picture_data_url_is_invalid(url: str) -> bool:
+    """True when a ``data:image/`` URL is not a base64 image data URL."""
+    return url.startswith("data:image/") and _DATA_IMAGE_URL_RE.fullmatch(url) is None
+
+
+def _validate_pictures(messages: list[dict[str, Any]]) -> Optional[str]:
+    """Return a short error for a malformed typed picture part, else ``None``.
+
+    String content and ``type: "text"`` parts are ignored: a chat that merely
+    mentions a data URL in text is not a picture request. Only the shape of
+    typed picture parts is checked; the existing outbound downscale step in
+    ``_govern_messages`` remains the only transformation of a well-formed
+    picture.
+    """
+    for part in _typed_picture_parts(messages):
+        ptype = part.get("type")
+        if ptype == "image_url":
+            image_url = part.get("image_url")
+            if not isinstance(image_url, dict):
+                return "Malformed picture part: missing image_url"
+            url = image_url.get("url")
+            if not isinstance(url, str) or not url.strip():
+                return "Malformed picture part: missing image_url.url"
+            url = url.strip()
+            if _picture_url_scheme_is_invalid(url):
+                return _PICTURE_URL_ERROR
+            if _picture_data_url_is_invalid(url):
+                return "Invalid picture data URL"
+        elif ptype == "image":
+            source = part.get("source")
+            if not isinstance(source, dict):
+                return "Malformed picture part: missing image source"
+            source_type = source.get("type")
+            if source_type not in ("base64", "url"):
+                return "Malformed picture part: invalid image source.type"
+            if source_type == "base64":
+                value = source.get("data")
+                if not isinstance(value, str) or not value.strip():
+                    value = source.get("base64")
+                if not isinstance(value, str) or not value.strip():
+                    return "Malformed picture part: missing image source.data"
+            else:
+                value = source.get("url")
+                if not isinstance(value, str) or not value.strip():
+                    return "Malformed picture part: missing image source.url"
+                value = value.strip()
+                if _picture_url_scheme_is_invalid(value):
+                    return _PICTURE_URL_ERROR
+                if _picture_data_url_is_invalid(value):
+                    return "Invalid picture data URL"
+    return None
 
 
 def _resolve_session_id(messages: list[dict[str, Any]], app: FastAPI) -> str:
@@ -549,11 +644,9 @@ async def health_check(request: Request) -> JSONResponse:
     return JSONResponse({
         "status": "ok",
         "uptime_seconds": time.time() - state.server_start_ts,
-        "active_model": state.active_heavy_model or "none",
+        "active_model": "polystrata",
         "active_priority": state.active_priority,
         "requests_served": state.requests_served,
-        "gpu_occupied": state.systemd.is_gpu_occupied()
-        if state.systemd else False,
     })
 
 
@@ -563,28 +656,44 @@ async def health_check(request: Request) -> JSONResponse:
 
 async def list_models(request: Request) -> JSONResponse:
     """
-    Enumerate available llama.cpp models from Systemd services.
+    Return the fixed OpenAI-compatible model list (S1/S9).
 
-    Returns an OpenAI-compatible model list with an ``"auto"`` entry
-    for proxy-managed routing.
+    The list comes from constants only: proxy-managed ``auto``, every
+    client-visible model key on the one PolyStrata server, and the opencode
+    bridge keys. Installed systemd units are not discovery
+    source, so ``scan_models()`` is never called here and ``app.state.systemd``
+    is not needed.
+
+    PolyStrata entries and ``auto`` expose ``context_length`` and
+    ``max_model_len`` from ``RUNTIME_CONTEXT_WINDOWS`` so clients see the
+    real runtime window instead of a guessed default. ``auto`` uses the
+    smallest window. Bridge entries omit both fields.
     """
-    state = request.app.state
-    systemd = state.systemd
-
-    if systemd is None:
-        return JSONResponse(
-            {"object": "list", "data": []},
-        )
-
-    models = await systemd.scan_models()
-    # Prepend the "auto" routing entry
-    models.insert(0, {
+    auto_entry: dict[str, Any] = {
         "id": "auto",
         "object": "model",
         "owned_by": "proxy-orchestrator",
         "port": 0,
-    })
-    # Bridge model keys (opencode serve backend) — pickable like any model.
+    }
+    if RUNTIME_CONTEXT_WINDOWS:
+        auto_ctx: int = min(RUNTIME_CONTEXT_WINDOWS.values())
+        auto_entry["context_length"] = auto_ctx
+        auto_entry["max_model_len"] = auto_ctx
+    models: list[dict[str, Any]] = [auto_entry]
+
+    for key in ALL_MODEL_KEYS:
+        entry: dict[str, Any] = {
+            "id": key,
+            "object": "model",
+            "owned_by": "polystrata",
+            "port": POLYSTRATA_PORT,
+        }
+        ctx: Optional[int] = RUNTIME_CONTEXT_WINDOWS.get(key)
+        if ctx is not None:
+            entry["context_length"] = ctx
+            entry["max_model_len"] = ctx
+        models.append(entry)
+
     for key in sorted(BRIDGE_MODEL_KEYS):
         models.append({
             "id": key,
@@ -592,6 +701,7 @@ async def list_models(request: Request) -> JSONResponse:
             "owned_by": "opencode-bridge",
             "port": 0,
         })
+
     return JSONResponse({"object": "list", "data": models})
 
 
@@ -605,8 +715,8 @@ async def list_models(request: Request) -> JSONResponse:
 #: injection (_repo_context_block).  The capture runs from stream
 #: generators (_opencode_task_response) that hold no app.state handle, so
 #: threading app state through would couple the task response to the
-#: FastAPI app — accepted project exception (2026-08-14, mirrors the
-#: prompt_cache F6 carve-out).  Small, per-process; dies with the process.
+#: FastAPI app.  Accepted project exception (2026-08-14).  Small,
+#: per-process; dies with the process.
 _RECENT_OPENCODE_WORK: list[dict[str, Any]] = []
 _MAX_RECENT_WORK = 2
 
@@ -917,59 +1027,6 @@ def _priming_caller_for(headers: dict[str, str], caller_type: str) -> str:
     return caller_type or "unknown"
 
 
-async def _reclassify_gated(
-    classification: dict[str, Any],
-    user_text: str,
-    *,
-    port: int = 0,
-) -> dict[str, Any]:
-    """Professional reclassification (user-approved 2026-08-09; gated
-    2026-08-11): the 2B frontdesk under-judges complex work, so ask the
-    professional to reclassify BEFORE answering — but ONLY when the
-    frontdesk flags medium/high complexity.  The gate restores the fast
-    path for simple requests: the reclass costs a full ~12s professional
-    generation and its KV-cache is NOT reusable by the answering pass
-    (the system prompts diverge at the first token).  The reclassified
-    intent/priority/complexity replace the frontdesk's values and the
-    proxy assigns the reclass-recommended sampling parameters to the
-    answering call.  Best-effort: any failure keeps the frontdesk's
-    classification.  Returns the reclass dict (empty when gated off or
-    failed).
-    """
-    # The gate runs the professional second opinion when the frontdesk
-    # flags medium/high complexity OR the request is a coding task
-    # (intent CODE).  The frontdesk UNDER-JUDGES complex work — its
-    # complexity rating is the unreliable signal — so coding tasks
-    # always reclassify (2026-08-11: a medium-complexity coding task
-    # rated low by the frontdesk skipped the reclass entirely).
-    intent = classification.get("intent", "")
-    if (
-        intent != "CODE"
-        and classification.get("complexity", "low") not in ("medium", "high")
-    ):
-        return {}
-    try:
-        reclass = await reclassify_with_professional(
-            user_text, model_port=port,
-        )
-    except (httpx.HTTPError, OSError, ValueError):
-        return {}
-    if reclass.get("intent"):
-        classification["intent"] = reclass["intent"]
-        classification["priority"] = reclass.get(
-            "priority", classification.get("priority", 2),
-        )
-        classification["complexity"] = reclass.get(
-            "complexity", classification.get("complexity", "low"),
-        )
-        logger.info(
-            "Professional reclassified: intent=%s priority=%s complexity=%s",
-            classification["intent"], classification["priority"],
-            classification["complexity"],
-        )
-    return reclass
-
-
 async def chat_completions(request: Request) -> Response:
     """
     OpenAI-compatible chat completions endpoint.
@@ -978,8 +1035,8 @@ async def chat_completions(request: Request) -> Response:
 
     1. Parse request body (messages, model, temperature, top_p, max_tokens, tools).
     2. Determine lane from headers (``sk-ide-pass`` → Lane B).
-    3. Lane A: classify with 2B Front Desk → intent, priority, project, is_factual.
-    4. Lane B: bypass frontdesk, intent=CODE, priority=1.
+    3. Lane A: deterministic classification → intent, priority, project, is_factual.
+    4. Lane B: bypass classification, intent=CODE, priority=1.
     5. Semantic cache check for factual queries.
     6. Resolve route (CHAT/TOOL → professional; heavy intents enqueued).
     7. Handle embedded commands (/pause, /resume, /cloud).
@@ -1001,6 +1058,57 @@ async def chat_completions(request: Request) -> Response:
     if not messages:
         return JSONResponse({"error": "messages array required"}, status_code=400)
 
+    # ---- Picture validation, before stop checks or any classification ------
+    # A picture request is either rejected here (support off, or a malformed
+    # part) or passed on unchanged apart from the outbound downscale step.
+    if _typed_picture_parts(messages):
+        if not VISION_ENABLED:
+            return JSONResponse(
+                {"error": {
+                    "message": "Picture input is disabled on this proxy",
+                    "type": "invalid_request_error",
+                }},
+                status_code=400,
+            )
+        picture_error = _validate_pictures(messages)
+        if picture_error is not None:
+            return JSONResponse(
+                {"error": {
+                    "message": picture_error,
+                    "type": "invalid_request_error",
+                }},
+                status_code=400,
+            )
+
+    # ---- Stop validation, before classification, enqueue or upstream call --
+    # PolyStrata accepts one string or a list of at most four strings. Keep
+    # the client's value unchanged; never send proxy default stops here.
+    stop_value = body.get("stop")
+    stop_payload: Any = None
+    if stop_value is not None:
+        if isinstance(stop_value, str):
+            stop_payload = stop_value
+        elif isinstance(stop_value, list) and all(
+            isinstance(seq, str) for seq in stop_value
+        ):
+            if len(stop_value) > MAX_STOP_SEQUENCES:
+                return JSONResponse(
+                    {"error": {
+                        "message": "stop accepts at most 4 sequences",
+                        "type": "invalid_request_error",
+                    }},
+                    status_code=400,
+                )
+            stop_payload = stop_value
+        else:
+            return JSONResponse(
+                {"error": {
+                    "message": "stop accepts at most 4 sequences",
+                    "type": "invalid_request_error",
+                }},
+                status_code=400,
+            )
+
     requested_model = body.get("model", "auto").lower()
     tools = body.get("tools", None)
     # The proxy always streams to llama.cpp internally, but a client that
@@ -1013,16 +1121,9 @@ async def chat_completions(request: Request) -> Response:
     # returned raw SSE text, the SDK stored it as the assistant message,
     # and zero tool_calls were parsed.  See ``_collect_chat_completion``.
     client_stream = bool(body.get("stream", False))
-    temperature = body.get("temperature", 0.7)
-    top_p = body.get("top_p", 1.0)
-    max_tokens = body.get("max_tokens", 4096)
-    thinking_budget_tokens = body.get("thinking_budget_tokens")
-
-    # R11 fields beyond temperature/top_p/max_tokens — forwarded in direct
-    # mode and overridden by profile values in auto-routed/dream mode.
-    seed = body.get("seed")
-    top_logprobs = body.get("top_logprobs")
-    response_format = body.get("response_format")
+    max_tokens = body.get("max_tokens")
+    if max_tokens is None:
+        max_tokens = 4096
 
     # ---- Discriminate caller type ------------------------------------------
     headers = dict(request.headers)
@@ -1033,7 +1134,7 @@ async def chat_completions(request: Request) -> Response:
     # ---- Prepare messages (Glass Pipe Rule: NO text alteration) ------------
     processed_messages: list[dict[str, Any]] = list(messages)  # Shallow copy
 
-    # ---- Lane B (IDE passthrough): bypass frontdesk ----------------------
+    # ---- Lane B (IDE passthrough): bypass classification ----------------
     if caller_type == "IDE" or lane_b:
         # Classic IDE clients (aider/cline/vscode) get no tools — they
         # handle text-only model responses.  opencode is different: it is
@@ -1043,7 +1144,7 @@ async def chat_completions(request: Request) -> Response:
         if "opencode" not in request.headers.get("user-agent", "").lower():
             tools = None
         # Messages pass through unchanged
-        logger.info("Lane B (IDE passthrough) — bypassing frontdesk")
+        logger.info("Lane B (IDE passthrough) — bypassing classification")
     elif caller_type == "AGENTIC":
         # ---- AGENTIC: handle tool loops and inject native tools -------------
         # Strip "llama-" prefix if present for domain matching
@@ -1083,14 +1184,10 @@ async def chat_completions(request: Request) -> Response:
             )
             tools = None
 
-    # R17 trigger: proxy owns model pick → proxy owns sampling parameters.
-    # Direct calls (client picked the model) keep R1/R7 client-wins.
-    auto_authority = (requested_model == "auto") or (is_dream and caller_type == "AGENTIC")
-
-    # ---- Build full conversation context for frontdesk classification ------
+    # ---- Build full conversation context for classification ----------------
     # Uses newest-first truncation: the latest user message is ALWAYS
     # fully preserved.  Older messages are dropped first when the
-    # 2000-char budget is exceeded.  This ensures the 2B model sees
+    # 2000-char budget is exceeded.  This ensures the heuristic sees
     # the complete current request with recent context for references.
     MAX_CONTEXT_CHARS = 2000
 
@@ -1203,7 +1300,7 @@ async def chat_completions(request: Request) -> Response:
         await _persist_opencode_sessions(request.app)
         return resp
 
-    # ---- Dream/soul fast-path: bypass frontdesk, route to professional ----
+    # ---- Dream/soul fast-path: skip classification, route to professional ----
     if is_dream:
         logger.info("Dream/soul process detected — routing to professional (priority 3)")
         port = await systemd.get_port("professional")
@@ -1213,33 +1310,38 @@ async def chat_completions(request: Request) -> Response:
             is_cpu_fallback=False,
             hardware_path="hybrid",
             priority=3,
-            intent="ARCHITECT",
+            intent="DREAM",
             project_id="soul",
             is_factual=False,
             is_lane_b=False,
-            bypass_frontdesk=True,
             tools_required=False,
         )
-        # Jump straight to payload building, skipping frontdesk + cache
-        # R17: dream/soul path is authoritative — use professional profile values
-        # when available, otherwise fall back to the legacy hardcoded defaults.
-        profiles = state.model_profiles
-        entry = profiles.resolve("ARCHITECT", "professional") if profiles else None
-        if entry is not None:
-            parameters = {**entry.values}
-        else:
-            parameters = {
-                "temperature": 0.2,
-                "max_tokens": 4096,
-                "thinking_budget_tokens": 4096,
-            }
+        # Jump straight to payload building, skipping classification + cache.
+        # One effective mode for the dream path. A client-named model keeps its
+        # own sampling values and the table fills only absent fields; an auto
+        # dream request takes the mode's set, as on Lane A and Lane B.
+        mode = resolve_effective_mode(
+            "DREAM",
+            body=body,
+            headers=headers,
+            has_image=bool(_typed_picture_parts(processed_messages)),
+            table=state.sampling_table,
+        )
+        sampling = state.sampling_table.sampling_for_mode(mode) if state.sampling_table else {}
+        client_owns_sampling = requested_model != "auto"
+        resolved = _resolve_sampling(body, sampling, client_owns_sampling)
+        parameters = {**resolved, "max_tokens": max_tokens}
+        # A direct call replaces nothing, so it must not announce a replacement.
+        supplied = [] if client_owns_sampling else [
+            field for field in resolved if field in sampling
+        ]
 
         job_id = str(uuid.uuid4())
         if db:
             job_id = await db.enqueue_job(
                 messages_json=json.dumps(processed_messages),
                 priority=3,
-                intent="ARCHITECT",
+                intent="DREAM",
                 project_id="soul",
                 tools_json=json.dumps(tools) if tools else None,
                 parameters_json=json.dumps(parameters),
@@ -1252,31 +1354,29 @@ async def chat_completions(request: Request) -> Response:
                 request,
                 processed_messages,
                 model_key="professional",
-                max_tokens=int(parameters["max_tokens"]),
+                max_tokens=int(max_tokens),
                 has_tools=bool(tools),
             ),
-            "temperature": parameters["temperature"],
-            "max_tokens": parameters["max_tokens"],
+            **resolved,
+            "max_tokens": max_tokens,
             "stream": True,
-            "stop": STOP_SEQS,
+            "reasoning_effort": mode,
         }
-        if "thinking_budget_tokens" in parameters:
-            payload["thinking_budget_tokens"] = parameters["thinking_budget_tokens"]
+        if stop_value is not None:
+            payload["stop"] = stop_payload
         if tools:
             payload["tools"] = tools
 
         proxy_preamble: list[str] = []
-        if entry is not None:
-            # Only report fields actually forwarded to the model — the
-            # dream payload carries a subset of the R11 profile set.
-            replaced_fields = [f for f in entry.values if f in payload]
+        if supplied:
             params_replaced_payload = {
                 "kind": "params_replaced",
                 "ts": int(time.time()),
                 "data": {
                     "model": "professional",
-                    "replaced": replaced_fields,
-                    "values": {field: entry.values[field] for field in replaced_fields},
+                    "mode": mode,
+                    "replaced": supplied,
+                    "values": {field: resolved[field] for field in supplied},
                 },
             }
             proxy_preamble.append(
@@ -1286,7 +1386,17 @@ async def chat_completions(request: Request) -> Response:
         from cooling import CoolingStateMachine
         hardware_path = CoolingStateMachine.hardware_path_for_model("professional")
         session_id = _resolve_session_id(processed_messages, request.app)
-        stream_gen = _event_stream_with_model_startup(
+        chat_stream, err = await _open_upstream(
+            endpoint=route.model_key, payload=payload, port=route.port, headers={},
+        )
+        if err is not None:
+            if db:
+                try:
+                    await db.fail_job(job_id)
+                except (OSError, ValueError):
+                    logger.exception("Failed to mark job %s failed", job_id)
+            return err
+        stream_gen = _event_stream(
             state=state, app=request.app, route=route, payload=payload, fwd_headers={},
             job_id=job_id, project_id="soul",
             processed_messages=processed_messages,
@@ -1294,25 +1404,34 @@ async def chat_completions(request: Request) -> Response:
             hardware_path=hardware_path,
             proxy_preamble=proxy_preamble,
             session_id=session_id,
+            chat_stream=chat_stream,
         )
         if not client_stream:
             # Non-streaming client (e.g. nanobot dream/heartbeat): return
             # a JSON ChatCompletion assembled from the SSE stream.
-            return JSONResponse(await _collect_chat_completion(stream_gen))
+            try:
+                body, status = await _collect_chat_completion(stream_gen)
+            finally:
+                # aclose is idempotent, so the generator's own close is safe.
+                await chat_stream.aclose()
+            return JSONResponse(body, status_code=status)
         return StreamingResponse(
             stream_gen,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+            # Close the opened upstream stream even if the client disconnects
+            # before the SSE generator starts and its finally can run.
+            background=BackgroundTask(chat_stream.aclose),
         )
 
-    # ---- Lane A: classify intent via 2B Front Desk --------------------------
+    # ---- Lane A: classify intent deterministically -------------------------
     # Check if the conversation already has tool calls in progress (from
     # a previous tool-calling interaction in this session).  If so, skip
-    # frontdesk classification entirely and preserve the classified route —
+    # classification entirely and preserve the classified route —
     # reclassifying mid-tool-flow causes wrongful model switches that break
     # the tool execution chain.
     # Check if the LAST message in the conversation is a tool_call or tool
-    # result (mid-tool-flow).  Only skip frontdesk when the model is actively
+    # result (mid-tool-flow).  Only skip classification when the model is actively
     # executing tools — NOT when the user sends a new message after a
     # previous tool-calling interaction.  This prevents "Tell me a joke"
     # from being misclassified as TOOL simply because the conversation
@@ -1334,77 +1453,56 @@ async def chat_completions(request: Request) -> Response:
         "tools_required": False,
     }
 
-    # The professional's reclassification result (populated in the
-    # frontdesk branch below; empty for mid-tool-flow so the parameters
-    # section below never sees an unbound name).
-    reclass: dict[str, Any] = {}
-
     if has_tool_calls:
         # Conversation already has tool calls — preserve the classified
-        # route, don't let frontdesk reclassify and switch models
+        # route, don't let scoring switch models mid-flow
         classification["intent"] = "TOOL"
         classification["tools_required"] = True
         logger.info(
             "Mid-tool-flow detected (%d messages with tool_calls) — "
-            "skipping frontdesk, preserving classified route",
+            "skipping classifier, preserving classified route",
             sum(1 for m in processed_messages
                 if m.get("role") in ("assistant", "tool")
                 and ("tool_calls" in m or m.get("role") == "tool")),
         )
-    elif _request_has_image(processed_messages):
-        # Image requests: the frontdesk classifier cannot see images and
-        # misroutes them (e.g. to CODE) from the text alone.  Force the
-        # IMAGE intent — always professional, with the image profile's
-        # sampling parameters (R17 lookup via the "image" bucket).
+    elif _typed_picture_parts(processed_messages):
+        # Only a typed picture part forces IMAGE: the text classifier
+        # cannot see a real image part and would misroute it (e.g. to CODE).
+        # A data:image/ URL mentioned in plain text is text, not a picture
+        # request; it keeps its normal task mode and sampling row.
         classification["intent"] = "IMAGE"
         classification["priority"] = 2
         logger.info(
-            "Image request detected — frontdesk bypassed, intent forced to IMAGE",
+            "Typed picture part detected — classifier bypassed, intent forced to IMAGE",
         )
     elif not lane_b and caller_type != "IDE":
-        # Resolve the frontdesk port live from the systemd unit file so
-        # that ``call_llm()`` connects to the correct port.  Falls back
-        # to 0 (hard-coded dict) if systemd resolution fails.
-        frontdesk_port = await systemd.get_port("frontdesk")
-
-        # Extract tool names from the client-provided tools array so the
-        # frontdesk knows what tools are available when deciding
-        # tools_required.  Example: {"type":"function","function":{"name":"web_search"}} → "web_search"
-        available_tool_names = None
-        if tools:
-            available_tool_names = [
-                t.get("function", {}).get("name", "")
-                for t in tools
-                if isinstance(t, dict)
-            ]
-
-        classification = await classify_with_frontdesk(
-            user_text,
-            frontdesk_port=frontdesk_port,
-            available_tool_names=available_tool_names,
+        # Deterministic classification — no network call, file read or
+        # database write. The real classifier is synchronous; an AsyncMock
+        # test double stays awaitable, so await only when needed.
+        cached_coding = bool(session_key in _coding_decision_state(request.app))
+        raw_result = classify_request(
+            processed_messages,
+            has_tools=bool(tools),
+            session_id=session_key,
+            cached_coding=cached_coding,
         )
+        if inspect.isawaitable(raw_result):
+            raw_result = await raw_result
+        classification = dict(raw_result)
         logger.info(
-            "Frontdesk classified: intent=%s priority=%s project=%s factual=%s",
+            "Classifier: intent=%s priority=%s project=%s factual=%s",
             classification.get("intent"),
             classification.get("priority"),
             classification.get("project_name"),
             classification.get("is_factual"),
         )
-
-        systemd_state = getattr(request.app.state, "systemd", None)
-        reclass_port = 0
-        if systemd_state is not None:
-            reclass_port = await systemd_state.get_port("professional")
-        reclass = await _reclassify_gated(
-            classification, user_text, port=reclass_port,
-        )
     else:
         classification["intent"] = "CODE"
         classification["priority"] = 1
-        logger.info("Lane B — frontdesk bypassed, intent forced to CODE")
+        logger.info("Lane B — classification bypassed, intent forced to CODE")
 
     # ---- Code keyword heuristic FIRST (dominates tool keywords) ----------
-    # The 2B frontdesk sometimes misses explicit coding requests ("write a
+    # The deterministic classifier sometimes misses explicit coding requests ("write a
     # python script") and classifies them as CHAT, which would skip the
     # coding-decision gate and the code profile.  Force CHAT → CODE when
     # the query carries a strong coding signal.  Over-detection is safe:
@@ -1417,7 +1515,7 @@ async def chat_completions(request: Request) -> Response:
     # win, or the request silently skips the coding gate and the task is
     # never routed to OpenCode.
     if classification.get("intent") == "CHAT":
-        user_lower = user_text.lower()
+        user_lower = strip_runtime_metadata(user_text).lower()
         for kw in CODE_KEYWORDS:
             if kw in user_lower:
                 logger.info(
@@ -1439,8 +1537,8 @@ async def chat_completions(request: Request) -> Response:
                 )
                 classification["intent"] = "CODE"
 
-    # ---- Tool keyword heuristic: safety net for 2B frontdesk limitations ---
-    # If the 2B frontdesk classified as CHAT but the query contains obvious
+    # ---- Tool keyword heuristic: safety net for deterministic classifier limitations ---
+    # If the deterministic classifier classified as CHAT but the query contains obvious
     # tool-triggering keywords (weather, file I/O, web search, exec), force
     # intent to TOOL.  Over-detection is safe because TOOL-routed requests
     # reach a capable model (professional) that handles plain chat too.
@@ -1448,7 +1546,7 @@ async def chat_completions(request: Request) -> Response:
     # tool words ("write a script that checks tomorrow's forecast") is not
     # hijacked into TOOL.
     if classification.get("intent") == "CHAT":
-        user_lower = user_text.lower()
+        user_lower = strip_runtime_metadata(user_text).lower()
         for kw in TOOL_KEYWORDS:
             if kw in user_lower:
                 logger.info(
@@ -1458,8 +1556,8 @@ async def chat_completions(request: Request) -> Response:
                 classification["tools_required"] = True
                 break
 
-    # ---- Scholar keyword heuristic: safety net for 2B frontdesk limits ----
-    # The 2B frontdesk misses deep-research phrasings ("compare transformer
+    # ---- Scholar keyword heuristic: safety net for deterministic classifier limits ----
+    # The deterministic classifier misses deep-research phrasings ("compare transformer
     # architectures BERT vs GPT vs T5" came back CHAT), and SCHOLAR routes
     # to a DIFFERENT model (scholar) — unlike CHAT/TOOL/CODE which all
     # collapse onto professional.  This net is the only guard between a
@@ -1468,7 +1566,7 @@ async def chat_completions(request: Request) -> Response:
     # is intentionally broad: over-detection to scholar is bounded by the
     # comparison/research vocabulary being rare in plain chat.
     if classification.get("intent") == "CHAT":
-        user_lower = user_text.lower()
+        user_lower = strip_runtime_metadata(user_text).lower()
         for kw in SCHOLAR_KEYWORDS:
             if kw in user_lower:
                 logger.info(
@@ -1478,19 +1576,19 @@ async def chat_completions(request: Request) -> Response:
                 break
 
     # ---- Factual keyword heuristic: make the semantic cache useful --------
-    # The 2B frontdesk's is_factual is unreliable (it marked "what is the
+    # The deterministic classifier's is_factual is unreliable (it marked "what is the
     # capital of france" as non-factual), starving the semantic cache.
     # Force it for obvious factual phrasings so repeat factual questions
     # are served from cache without waking the GPU.
     if not classification.get("is_factual"):
-        user_lower = user_text.lower()
+        user_lower = strip_runtime_metadata(user_text).lower()
         for kw in FACTUAL_KEYWORDS:
             if kw in user_lower:
                 classification["is_factual"] = True
                 break
 
-    # ---- Invalid-input interception (frontdesk is_valid + noise guard) ------
-    # The 2B frontdesk's ``is_valid`` signal was computed but never acted
+    # ---- Invalid-input interception (classifier is_valid + noise guard) -----
+    # The deterministic classifier's ``is_valid`` signal was computed but never acted
     # on: complete nonsense still burned the professional model.  Intercept
     # it here.  The deterministic noise guard fires on its own (the 2B's
     # is_valid is inconsistent); the ``is_valid`` signal additionally
@@ -1516,7 +1614,10 @@ async def chat_completions(request: Request) -> Response:
         )
 
     # ---- Semantic cache check for factual queries ---------------------------
-    if classification.get("is_factual"):
+    # The text cache is for text answers only. A picture request never reads
+    # or writes it: the typed parts that gate the vision switch decide here.
+    has_picture = bool(_typed_picture_parts(processed_messages))
+    if classification.get("is_factual") and not has_picture:
         cached = await check_semantic_cache(user_text, True, db)
         if cached:
             logger.info("Returning cached response for factual query")
@@ -1539,7 +1640,6 @@ async def chat_completions(request: Request) -> Response:
             project_id="general",
             is_factual=False,
             is_lane_b=True,
-            bypass_frontdesk=True,
         )
     else:
         # Lane A: GPU-aware routing.  CHAT/TOOL contention with a
@@ -1551,9 +1651,9 @@ async def chat_completions(request: Request) -> Response:
 
     # ---- Client-named-model override (R19) ---------------------------------
     # When the client picks a specific model (not "auto"), use it directly
-    # instead of the frontdesk-classified one. Lane B / IDE passthrough is
+    # instead of the classifier-classified one. Lane B / IDE passthrough is
     # exempt — it always pins "professional" by design.  intent is preserved
-    # so the profile lookup for thinking_budget_tokens still works.
+    # so it still feeds classification.
     #
     # Also clears route.is_cpu_fallback: the override is an explicit client
     # request, not a fallback — the hotswap wrapper at routes.py:871
@@ -1609,43 +1709,28 @@ async def chat_completions(request: Request) -> Response:
 
     # ---- Update application state -------------------------------------------
     state.active_priority = route.priority
-    # Only update active_heavy_model for GPU routes — never clear to None
-    # when routing to a CPU-only model, because a heavy GPU model may still
-    # be actively streaming for an ongoing generation.  Clearing it would
-    # trigger cleanup logic that kills the in-progress stream.
-    if route.hardware_path == "gpu":
-        state.active_heavy_model = route.model_key
     state.requests_served += 1
 
-    # ---- Build generation parameters ---------------------------------------
-    # R17: when the proxy picked the model, profile values own the full R11
-    # set; otherwise R1/R7 client-wins stays in force.
-    profiles = state.model_profiles
-    entry = profiles.resolve(route.intent, route.model_key) if profiles else None
-
-    # The professional's reclassification recommends sampling parameters
-    # (temperature / top_p / thinking_budget_tokens) for the answering
-    # call.  When present they win over the profile defaults — the
-    # reclassification saw the actual request context (KV-cached, so the
-    # answering pass reuses its preprocessing).
-    reclass_params: dict[str, Any] = reclass.get("parameters") or {}
-
-    if auto_authority and entry is not None:
-        parameters = {**entry.values, **reclass_params}
-    else:
-        # R1/R7 client-wins: when the client picked the model, the client's
-        # sampling parameters are authoritative. We only fill in a
-        # model-specific default for thinking_budget_tokens when the client
-        # omitted it.
-        parameters = {
-            "temperature": temperature,
-            "top_p": top_p,
-            "max_tokens": max_tokens,
-        }
-        if entry is not None and "thinking_budget_tokens" in entry.values:
-            parameters["thinking_budget_tokens"] = entry.values["thinking_budget_tokens"]
-        if thinking_budget_tokens is not None:
-            parameters["thinking_budget_tokens"] = thinking_budget_tokens
+    # ---- Resolve one effective mode and its sampling set -------------------
+    # A client-named model keeps its own values, on Lane B too (Glass Pipe);
+    # auto takes the mode's set. The reclassifier's suggested sampling values
+    # are ignored.
+    client_owns_sampling = requested_model != "auto"
+    task_key = "LANE_B" if route.is_lane_b else route.intent
+    mode = resolve_effective_mode(
+        task_key,
+        body=body,
+        headers=headers,
+        has_image=bool(_typed_picture_parts(processed_messages)),
+        table=state.sampling_table,
+    )
+    sampling = state.sampling_table.sampling_for_mode(mode) if state.sampling_table else {}
+    resolved = _resolve_sampling(body, sampling, client_owns_sampling)
+    parameters = {**resolved, "max_tokens": max_tokens}
+    # A direct call replaces nothing, so it must not announce a replacement.
+    supplied = [] if client_owns_sampling else [
+        field for field in resolved if field in sampling
+    ]
 
     # ---- Register job in database -------------------------------------------
     job_id = str(uuid.uuid4())
@@ -1664,100 +1749,40 @@ async def chat_completions(request: Request) -> Response:
         )
 
     # ---- Build payload for target model ------------------------------------
-    # When tools are present, filter out ReAct-era stop sequences
-    # ("Observation:", "```output") that can cause premature termination
-    # mid-tool-call.  The model's native chat template handles tool calls
-    # natively and doesn't need these Agent-loop artifacts.  Without tools,
-    # all stop sequences are preserved for clean text generation.
-    effective_stops = list(STOP_SEQS)
-    if tools:
-        effective_stops = [
-            s for s in STOP_SEQS
-            if s not in ("Observation:", "```output")
-        ]
-
     payload = {
         "messages": await _govern_messages(
             request,
             processed_messages,
             model_key=route.model_key,
-            max_tokens=int(parameters["max_tokens"]),
+            max_tokens=int(max_tokens),
             has_tools=bool(tools),
         ),
-        "temperature": parameters["temperature"],
-        "top_p": parameters["top_p"],
-        "max_tokens": parameters["max_tokens"],
+        **resolved,
+        "max_tokens": max_tokens,
         "stream": True,
-        "stop": effective_stops,
+        "reasoning_effort": mode,
     }
-    if "thinking_budget_tokens" in parameters:
-        payload["thinking_budget_tokens"] = parameters["thinking_budget_tokens"]
+    if stop_value is not None:
+        payload["stop"] = stop_payload
     if tools:
         payload["tools"] = tools
 
-    # Thinking-mode control — the proxy is the **authoritative** source
-    # for ``enable_thinking`` on every request.  The service-level
-    # ``--chat-template-kwargs '{"enable_thinking": false}'`` is a
-    # fallback for clients that bypass the proxy, but it has been
-    # observed to NOT be respected across multi-turn conversations on
-    # Qwen 3.5 (the chat template honors the override for the first
-    # turn only).  Per-request injection is the only reliable mechanism.
-    #
-    # Decision matrix (the proxy's contract):
-    #
-    #   - X-Proxy-Thinking: true  → enable_thinking: True (force on)
-    #   - X-Proxy-Thinking: false → enable_thinking: False (force off)
-    #   - complex intent (CODE/SCHOLAR/CREATIVE/ARCHITECT)
-    #     AND classifier says tools NOT required → enable_thinking: True
-    #   - simple intent, TOOL intent, or tools_required=True
-    #                                          → enable_thinking: False
-    #
-    # NOTE: tool presence alone does NOT disable thinking anymore.  Every
-    # real client (nanobot, opencode, OpenWebUI) attaches its tool set to
-    # EVERY request, so a tools-presence gate made the thinking-ON path
-    # unreachable in practice.  The intent + tools_required classification
-    # is the driver; the tool-call corruption (text-based ``<tool_call>``
-    # on later turns) is contained by the fixed chat template
-    # (preserve_thinking: false) and the ToolCallTextToStructured state
-    # machine, verified live (thinking ON + tools: 48 reasoning chunks,
-    # 7 clean structured tool calls, 0 text-tool-call leak).  Mid-tool-flow
-    # continuations classify as TOOL, so they stay thinking-off.
-    thinking_header = headers.get("x-proxy-thinking", "").lower()
-    user_agent = headers.get("user-agent", "").lower()
-    if thinking_header == "true":
-        payload["chat_template_kwargs"] = {"enable_thinking": True, "preserve_thinking": True}
-    elif thinking_header == "false":
-        payload["chat_template_kwargs"] = {"enable_thinking": False, "preserve_thinking": False}
-    elif "opencode" in user_agent:
-        # opencode's agent expects content/tool_calls, not reasoning-only:
-        # the local Qwen professional with thinking ON emits reasoning but
-        # NO content, so the opencode agent sees an empty response and
-        # stalls ("local model doesn't work in opencode").  Force thinking
-        # off for opencode clients.
-        payload["chat_template_kwargs"] = {"enable_thinking": False, "preserve_thinking": False}
-    else:
-        intent = (classification or {}).get("intent", "").upper()
-        tools_required = (classification or {}).get("tools_required", False)
-        if (
-            intent in ("CODE", "SCHOLAR", "CREATIVE", "ARCHITECT")
-            and not tools_required
-        ):
-            payload["chat_template_kwargs"] = {"enable_thinking": True, "preserve_thinking": True}
-        else:
-            # CHAT, TOOL, or tools_required=True: no thinking
-            payload["chat_template_kwargs"] = {"enable_thinking": False, "preserve_thinking": False}
-
-    # Forward additional OpenAI fields from the client body (R11 hardening).
+    # Forward the remaining OpenAI fields. The six sampling fields and
+    # reasoning_effort are owned by the resolved mode, never by this loop.
     for field in OPENAI_FORWARD_FIELDS:
+        if field in SAMPLING_FIELDS or field == "reasoning_effort":
+            continue
         if body.get(field) is not None:
             payload[field] = body[field]
 
-    # R17: re-apply profile values for the R11 set so profile wins regardless
-    # of any client-forwarded values.
-    if auto_authority and entry is not None:
-        for field in R11_AUTHORITY_FIELDS:
-            if field in entry.values:
-                payload[field] = entry.values[field]
+    # Glass Pipe on a direct call: the client's thinking budget passes through,
+    # and an unknown effort reaches PolyStrata, which answers with a 400.
+    if client_owns_sampling:
+        if body.get("thinking_budget_tokens") is not None:
+            payload["thinking_budget_tokens"] = body["thinking_budget_tokens"]
+        client_effort = body.get("reasoning_effort")
+        if isinstance(client_effort, str) and client_effort and normalize_effort(client_effort) is None:
+            payload["reasoning_effort"] = client_effort
 
     # ---- Forward headers for Lane B ----------------------------------------
     fwd_headers: dict[str, str] = {}
@@ -1767,23 +1792,23 @@ async def chat_completions(request: Request) -> Response:
     # ---- Determine cooling hardware path -----------------------------------
     # Resolve from the cooling module's classification.  This ensures
     # hybrid models (architect, coder, creative, professional, scholar)
-    # write to BOTH CPU and GPU IPC files, CPU-only models (frontdesk)
+    # write to BOTH CPU and GPU IPC files; there are no CPU-only models
     # write only to CPU, and GPU-only models (chatter) write
     # only to GPU.
     from cooling import CoolingStateMachine
     hardware_path = CoolingStateMachine.hardware_path_for_model(route.model_key)
 
-    # R17: build params_replaced event when authority was applied.
+    # Announce the sampling values the proxy supplied on an auto request.
     proxy_preamble: list[str] = []
-    if auto_authority and entry is not None:
-        replaced_fields = list(entry.values.keys())
+    if supplied:
         params_replaced_payload = {
             "kind": "params_replaced",
             "ts": int(time.time()),
             "data": {
                 "model": route.model_key,
-                "replaced": replaced_fields,
-                "values": {field: entry.values[field] for field in replaced_fields},
+                "mode": mode,
+                "replaced": supplied,
+                "values": {field: resolved[field] for field in supplied},
             },
         }
         proxy_preamble.append(
@@ -1800,7 +1825,17 @@ async def chat_completions(request: Request) -> Response:
         route.is_cpu_fallback,
     )
 
-    stream_gen = _event_stream_with_model_startup(
+    chat_stream, err = await _open_upstream(
+        endpoint=route.model_key, payload=payload, port=route.port, headers=fwd_headers,
+    )
+    if err is not None:
+        if db:
+            try:
+                await db.fail_job(job_id)
+            except (OSError, ValueError):
+                logger.exception("Failed to mark job %s failed", job_id)
+        return err
+    stream_gen = _event_stream(
         state=state,
         app=request.app,
         route=route,
@@ -1814,12 +1849,18 @@ async def chat_completions(request: Request) -> Response:
         proxy_preamble=proxy_preamble,
         client_named_model=client_named_model,
         session_id=_resolve_session_id(processed_messages, request.app),
-        cache_query=user_text if classification.get("is_factual") else "",
+        cache_query=user_text if classification.get("is_factual") and not has_picture else "",
+        chat_stream=chat_stream,
     )
     if not client_stream:
         # Non-streaming client: return a JSON ChatCompletion assembled
         # from the SSE stream (see ``_collect_chat_completion``).
-        return JSONResponse(await _collect_chat_completion(stream_gen))
+        try:
+            body, status = await _collect_chat_completion(stream_gen)
+        finally:
+            # aclose is idempotent, so the generator's own close is safe.
+            await chat_stream.aclose()
+        return JSONResponse(body, status_code=status)
     return StreamingResponse(
         stream_gen,
         media_type="text/event-stream",
@@ -1827,7 +1868,65 @@ async def chat_completions(request: Request) -> Response:
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
         },
+        # Close the opened upstream stream even if the client disconnects
+        # before the SSE generator starts and its finally can run.
+        background=BackgroundTask(chat_stream.aclose),
     )
+
+
+# ---------------------------------------------------------------------------
+# Upstream preflight — know the status before building any downstream response
+# ---------------------------------------------------------------------------
+
+async def _open_upstream(
+    *,
+    endpoint: str,
+    payload: dict[str, Any],
+    port: int,
+    headers: dict[str, str],
+) -> tuple[Optional[ChatStream], Optional[JSONResponse]]:
+    """Open the upstream stream, or return the error response to send instead.
+
+    ``asyncio.CancelledError`` is deliberately not caught: a caller that is
+    cancelled must stay cancelled.
+    """
+    try:
+        chat_stream = await open_chat_stream(
+            endpoint=endpoint,
+            payload=payload,
+            port=port,
+            headers=headers,
+        )
+        return chat_stream, None
+    except UpstreamHTTPError as exc:
+        upstream_name = "PolyStrata" if endpoint != "cloud" else "Upstream service"
+        message = f"{upstream_name} returned HTTP {exc.status_code}"
+        if exc.body:
+            message += f": {exc.body}"
+        error_body: dict[str, Any] = {
+            "error": {
+                "message": message,
+                "type": "rate_limited" if exc.status_code == 429 else "upstream_error",
+            },
+        }
+        response_headers: dict[str, str] = {}
+        if exc.retry_after is not None:
+            response_headers["Retry-After"] = str(max(1, int(exc.retry_after)))
+        return None, JSONResponse(
+            error_body,
+            status_code=exc.status_code,
+            headers=response_headers or None,
+        )
+    except UpstreamUnavailableError:
+        return None, JSONResponse(
+            {
+                "error": {
+                    "message": f"PolyStrata is not available on port {port}",
+                    "type": "service_unavailable",
+                },
+            },
+            status_code=503,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1849,6 +1948,7 @@ async def _event_stream(
     client_named_model: bool = False,
     session_id: str = "",  # SHA-256[:16]:<first_seen_unix> for cross-request loop detection
     cache_query: str = "",  # user_text for semantic-cache storage (factual queries)
+    chat_stream: Optional[ChatStream] = None,
 ) -> AsyncIterator[str]:
     """
     Core SSE streaming generator.
@@ -1909,6 +2009,9 @@ async def _event_stream(
     # Stays "unknown" if the generator is closed early (client disconnect
     # delivered as GeneratorExit) so the finally block can mark the job.
     outcome = "unknown"
+    # An SSE error event after a 200 ends the stream with failure semantics.
+    upstream_error = False
+    stream_source: Optional[AsyncIterator[dict[str, Any]]] = None
     try:
         # ---- Yield proxy-injected preamble events -------------------------
         # These events (e.g. params_replaced) are emitted before the
@@ -1937,12 +2040,31 @@ async def _event_stream(
             # Trailing newline: the triage must not run straight into
             # the model's response (2026-08-08).
             yield _make_status_chunk(triage_msg + "\n", kind="triage")
-        async for chunk in stream_llm(
-            endpoint=route.model_key,
-            payload=payload,
-            port=route.port,
-            headers=fwd_headers,
-        ):
+        if chat_stream is not None:
+            stream_source = chat_stream
+        else:
+            # Queue path: no preflighted stream was supplied.
+            stream_source = stream_llm(
+                endpoint=route.model_key,
+                payload=payload,
+                port=route.port,
+                headers=fwd_headers,
+            )
+        async for chunk in stream_source:
+            # ---- Upstream SSE error event (e.g. queue expiry) ----------------
+            # A 200 can still carry an error after output started. Relay it
+            # verbatim once, fail the job and stop: never replay the request.
+            if "error" in chunk:
+                outcome = "failed"
+                upstream_error = True
+                if db:
+                    await db.fail_job(job_id)
+                # Fail the job BEFORE the yield: a client that stops reading
+                # here closes the generator, so code after the yield never
+                # runs and cleanup must not leave a failed-less job.
+                yield f"data: {json.dumps(chunk)}\n\n"
+                break
+
             # ---- First chunk: step down cooling ------------------------------
             if not first_chunk_seen:
                 first_chunk_seen = True
@@ -2176,21 +2298,23 @@ async def _event_stream(
                 pending_tool_calls = {}
 
         # ---- Stream completed successfully ----------------------------------
-        outcome = "completed"
-        if db:
-            await db.complete_job(
-                job_id,
-                finish_reason="stop",
-                full_content="".join(full_content),
-            )
-            # Populate the semantic cache for factual queries so a repeated
-            # question is answered from cache without waking the GPU — the
-            # frontdesk's ``is_factual`` signal finally pays for itself.
-            if cache_query and route.is_factual and full_content:
-                try:
-                    await db.cache_store(cache_query, "".join(full_content))
-                except (sqlite3.Error, OSError, ValueError):
-                    logger.debug("Semantic cache store failed (non-critical)")
+        # An SSE error event already failed the job: no completion, no cache.
+        if not upstream_error:
+            outcome = "completed"
+            if db:
+                await db.complete_job(
+                    job_id,
+                    finish_reason="stop",
+                    full_content="".join(full_content),
+                )
+                # Populate the semantic cache for factual queries so a repeated
+                # question is answered from cache without waking the GPU — the
+                # classifier's ``is_factual`` signal finally pays for itself.
+                if cache_query and route.is_factual and full_content:
+                    try:
+                        await db.cache_store(cache_query, "".join(full_content))
+                    except (sqlite3.Error, OSError, ValueError):
+                        logger.debug("Semantic cache store failed (non-critical)")
         yield "data: [DONE]\n\n"
 
     # AGENTS.md rule 10 permits `except Exception` at the terminal SSE
@@ -2219,17 +2343,37 @@ async def _event_stream(
         logger.exception("Stream error for job %s: %s", job_id, exc)
         if db:
             await db.fail_job(job_id)
-        # Emit error as an SSE chunk so the client knows something went wrong
+        # C2: the terminal chunk carries an upstream status when one exists,
+        # so a non-streaming client gets the same status via the collector.
+        if isinstance(exc, UpstreamHTTPError):
+            message = str(exc)
+            error_type = "upstream_error"
+            status: int = exc.status_code
+        elif isinstance(exc, UpstreamUnavailableError):
+            message = str(exc)
+            error_type = "upstream_error"
+            status = 503
+        else:
+            message = f"Proxy stream error: {str(exc)}"
+            error_type = "proxy_error"
+            status = 502
         error_chunk = json.dumps({
             "error": {
-                "message": f"Proxy stream error: {str(exc)}",
-                "type": "proxy_error",
+                "message": message,
+                "type": error_type,
+                "status": status,
             },
         })
         yield f"data: {error_chunk}\n\n"
         yield "data: [DONE]\n\n"
 
     finally:
+        # ---- Close the upstream stream (given or opened here) ---------------
+        to_close = chat_stream if chat_stream is not None else stream_source
+        if to_close is not None:
+            with contextlib.suppress(Exception):
+                await to_close.aclose()
+
         # ---- Client-disconnect fallback -------------------------------------
         # Some frameworks deliver a disconnect as GeneratorExit (the
         # generator is closed) instead of task cancellation.  Neither the
@@ -2250,175 +2394,9 @@ async def _event_stream(
             await db.purge_stream_chunks(job_id)
 
 
-# ---------------------------------------------------------------------------
-# Model startup wrapper — starts heavy GPU models before streaming
-# ---------------------------------------------------------------------------
-
-async def _event_stream_with_model_startup(
-    state: "AppState",
-    app: FastAPI,
-    route: RouteDecision,
-    payload: dict[str, Any],
-    fwd_headers: dict[str, str],
-    job_id: str,
-    project_id: str,
-    processed_messages: list[dict[str, Any]],
-    requested_model: str,
-    hardware_path: str,
-    proxy_preamble: Optional[list[str]] = None,
-    client_named_model: bool = False,
-    session_id: str = "",
-    cache_query: str = "",
-) -> AsyncIterator[str]:
-    """
-    Wrapper around ``_event_stream`` that ensures heavy GPU models are
-    started and ready before attempting to stream.
-
-    For lightweight / CPU-resident models (chatter, frontdesk)
-    this is a passthrough — the model should already be running.  For
-    heavy GPU models (professional, coder, creative, scholar,
-    architect), this performs a hot-swap if the model is not already
-    the active heavy model, and streams a "loading" feedback message
-    to keep the frontend connection alive during cold start.
-
-    The backup version handled this inside queue_worker → manage_heavy_model
-    which ran systemd start + wait_for_port_readiness BEFORE streaming.
-    This wrapper brings the same behaviour to the direct-streaming path.
-    """
-    systemd = state.systemd
-    db = state.database
-    model_key = route.model_key
-
-    # Only intervene for heavy GPU models that may need cold-starting.
-    # CPU-resident and lightweight GPU models should already be running.
-    if model_key in _HEAVY_MODEL_KEYS and not route.is_cpu_fallback:
-        active_heavy = systemd.active_heavy_model
-        if active_heavy != model_key:
-            # ---- Model not running — start it with loading feedback ----------
-            label = MODEL_LABELS.get(model_key, model_key)
-
-            # Send loading feedback so the frontend doesn't timeout.
-            # Emitted as sentinel-prefixed delta.content (visible inline,
-            # stripped from the model-copy by strip_proxy_status).
-            loading_msg = (
-                f"🔃 [Proxy: Loading {label}, please wait..."
-                f"(cold start may take 30-120 seconds)]"
-            )
-            yield _make_status_chunk(loading_msg, kind="loading")
-
-            try:
-                # Before loading a heavy GPU model, stop any lightweight
-                # GPU models (chatter) that may occupy VRAM.
-                # The systemd.hot_swap() only stops the previous *heavy*
-                # model — chatter runs alongside and must be
-                # explicitly stopped to free VRAM for the heavy model.
-                gpu_lightweights = ["chatter"]
-                for lw in gpu_lightweights:
-                    if await systemd.is_active(lw):
-                        logger.info(
-                            "Stopping lightweight GPU model '%s' "
-                            "to free VRAM for heavy model '%s'", lw, model_key,
-                        )
-                        await systemd.stop_service(lw)
-                        # Wait for VRAM to actually be released
-                        await asyncio.sleep(3)
-
-                # Now hot-swap to the target heavy model with VRAM freed.
-                # systemd.hot_swap() calls systemctl stop on the previous
-                # heavy model (if any), waits VRAM_RELEASE_DELAY, starts
-                # the new model, and waits for port readiness.
-                logger.info(
-                    "Starting heavy model '%s' before streaming (was: %s)",
-                    model_key, active_heavy,
-                )
-                await systemd.hot_swap(
-                    from_domain=active_heavy or "",
-                    to_domain=model_key,
-                )
-                # Port may have changed — update the route
-                new_port = await systemd.get_port(model_key)
-                route.port = new_port
-                logger.info(
-                    "Model '%s' ready on port %d — proceeding with stream",
-                    model_key, new_port,
-                )
-            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-                logger.exception("Failed to start heavy model '%s': %s", model_key, exc)
-                # Emit the error and bail — don't try to stream to a dead port
-                error_chunk = json.dumps({
-                    "error": {
-                        "message": (
-                            f"Proxy error: Failed to load {label}. "
-                            f"Please try again later or use a lighter model."
-                        ),
-                        "type": "proxy_model_load_error",
-                    },
-                })
-                yield f"data: {error_chunk}\n\n"
-                yield "data: [DONE]\n\n"
-                # The job was already enqueued — mark it failed so it
-                # never lingers active and re-processes on restart
-                # (2026-08-11).
-                if db is not None:
-                    try:
-                        await db.fail_job(job_id)
-                    except (OSError, ValueError):
-                        logger.exception("Failed to mark job %s failed", job_id)
-                return
-
-            # ---- Restore project-specific KV cache if available --------------
-            # This dramatically speeds up warm starts for project sessions
-            # by loading a pre-saved KV cache from NVMe.  Mirrors the
-            # manage_slot_cache behaviour from the backup's queue_worker.
-            if project_id and project_id != "general":
-                from llm import manage_slot_cache
-                cache_filename = f"{project_id}_{model_key}.bin"
-                try:
-                    await manage_slot_cache(route.port, "restore", cache_filename)
-                    cache_msg = (
-                        f"💾 [Proxy: Restored project cache "
-                        f"'{project_id}' for {label}]"
-                    )
-                    yield _make_status_chunk(cache_msg, kind="cache")
-                except httpx.HTTPError:
-                    logger.debug(
-                        "Cache restore skipped for %s (non-critical)",
-                        cache_filename,
-                    )
-
-    # ---- Delegate to the core streaming generator ---------------------------
-    async for chunk in _event_stream(
-        state=state,
-        app=app,
-        route=route,
-        payload=payload,
-        fwd_headers=fwd_headers,
-        job_id=job_id,
-        project_id=project_id,
-        processed_messages=processed_messages,
-        requested_model=requested_model,
-        hardware_path=hardware_path,
-        proxy_preamble=proxy_preamble,
-        client_named_model=client_named_model,
-        session_id=session_id,
-        cache_query=cache_query,
-    ):
-        yield chunk
-
-    # ---- Save project-specific KV cache if heavy model ----------------------
-    if model_key in _HEAVY_MODEL_KEYS and project_id and project_id != "general":
-        from llm import manage_slot_cache
-        cache_filename = f"{project_id}_{model_key}.bin"
-        try:
-            await manage_slot_cache(route.port, "save", cache_filename)
-            logger.debug("Saved KV cache for project '%s' model '%s'", project_id, model_key)
-        except httpx.HTTPError:
-            logger.debug("Cache save failed for %s (non-critical)", cache_filename)
-
-
 async def _collect_chat_completion(
     stream: AsyncIterator[str],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int]:
     """
     Collect the proxy's SSE event stream into a JSON ChatCompletion.
 
@@ -2489,7 +2467,39 @@ async def _collect_chat_completion(
                 usage = obj["usage"]
 
     if error is not None:
-        return {"error": error}
+        # A mid-stream SSE error has no HTTP status line to map. Start at
+        # 502 so a non-dict error or an unknown type never surfaces as 200
+        # to a non-streaming client (S6/C2).
+        status = 502
+        if isinstance(error, dict):
+            # An explicit numeric status in 400..599 keeps the precedence
+            # it has always had: it wins over every derived value below.
+            # Any other value is ignored so the map below applies.
+            for field in ("status", "status_code"):
+                try:
+                    explicit = int(error.get(field, 0))
+                except (TypeError, ValueError):
+                    continue
+                if 400 <= explicit <= 599:
+                    status = explicit
+                    break
+            else:
+                # Map the exact PolyStrata error values from
+                # serve/server.py `_chat_failed`; never sniff message words.
+                error_type = error.get("type")
+                error_code = error.get("code")
+                if (
+                    error_type == "rate_limit_error"
+                    or error_code == "queue_wait_timeout"
+                ):
+                    status = 429
+                elif error_type == "model_busy":
+                    status = 409
+                elif error_type == "invalid_request_error":
+                    status = 400
+                elif error_type == "server_error":
+                    status = 503
+        return {"error": error}, status
 
     message: dict[str, Any] = {
         "role": "assistant",
@@ -2513,7 +2523,7 @@ async def _collect_chat_completion(
     }
     if usage is not None:
         body["usage"] = usage
-    return body
+    return body, 200
 
 
 # ---------------------------------------------------------------------------
@@ -2838,7 +2848,7 @@ async def _apply_coding_decision_gate(
     opencode routing, or the professional decision turn), or ``None`` to
     continue the normal flow.
     """
-    if route.is_lane_b or route.bypass_frontdesk:
+    if route.is_lane_b or route.intent == "DREAM":
         return None  # opencode caller → direct, never prompt
 
     decisions = _coding_decision_state(app)
@@ -2877,7 +2887,7 @@ async def _apply_coding_decision_gate(
     # ---- Fresh coding request: prompt once, then cache the choice ------
     if route.intent == "CODE" and not has_tool_calls:
         # MICRO-INPUT GUARD (2026-08-12): a single-word ping ("test",
-        # "hello") is not a coding task — the frontdesk over-classifies
+        # "hello") is not a coding task — the classifier over-classifies
         # short CODE intents, and the coding machinery (assessment +
         # prompt + recommendation) must not fire for them.  The normal
         # flow answers directly.
@@ -2908,12 +2918,13 @@ async def _apply_coding_decision_gate(
                 assessment_port = 0
                 if systemd is not None:
                     # Use the professional model (the capable local code
-                    # model) for the difficulty judgment — the 2B frontdesk
+                    # model) for the difficulty judgment — the deterministic classifier
                     # under-judges complex multi-file work.
                     assessment_port = await systemd.get_port("professional")
                 assessment = await evaluate_coding_task(
                     _last_user_text(messages),
                     model_port=assessment_port,
+                    sampling_table=getattr(app.state, "sampling_table", None),
                 )
                 difficulty = assessment.get("difficulty", "")
                 recommendation = assessment.get("recommendation", "")
@@ -3125,7 +3136,7 @@ def _build_triage_message(
 
     Example output (R19 client override — client specified the model):
         🔀 Client specified Professional (35B MoE). Routing on port 13103.
-        (frontdesk suggested CHAT, client model wins.)
+        (classifier suggested CHAT, client model wins.)
 
     Parameters
     ----------
@@ -3152,14 +3163,14 @@ def _build_triage_message(
     # R19 client override path: rewrite the message so the "classified
     # as X" line doesn't lie about the destination.  The classifier's
     # intent is preserved as context (in parens) so the user can see
-    # what the frontdesk would have picked.
+    # what the classifier picked.
     if client_named_model:
         parts = [
             f"🔀 Client specified {model_label}.",
             f"Routing on port {route.port}.",
         ]
         if route.intent:
-            parts.append(f"(frontdesk suggested {route.intent}, client model wins.)")
+            parts.append(f"(classifier suggested {route.intent}, client model wins.)")
         return " ".join(parts)
 
     # Standard auto-routed path

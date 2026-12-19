@@ -244,7 +244,7 @@ class TestStatusStrip:
         assert _strip_proxy_status_text(TRIAGE_TEXT) == "DONE"
 
     def test_strips_client_specified_triage(self) -> None:
-        text = "\u200b🔀 Client specified Professional (35B MoE). Routing on port 13109. (frontdesk suggested CHAT, client model wins.)ANSWER"
+        text = "\u200b🔀 Client specified Professional (35B MoE). Routing on port 13109. (classifier suggested CHAT, client model wins.)ANSWER"
         assert _strip_proxy_status_text(text) == "ANSWER"
 
     def test_no_sentinel_untouched(self) -> None:

@@ -663,21 +663,36 @@ async def list_models(request: Request) -> JSONResponse:
     bridge keys. Installed systemd units are not discovery
     source, so ``scan_models()`` is never called here and ``app.state.systemd``
     is not needed.
+
+    PolyStrata entries and ``auto`` expose ``context_length`` and
+    ``max_model_len`` from ``RUNTIME_CONTEXT_WINDOWS`` so clients see the
+    real runtime window instead of a guessed default. ``auto`` uses the
+    smallest window. Bridge entries omit both fields.
     """
-    models: list[dict[str, Any]] = [{
+    auto_entry: dict[str, Any] = {
         "id": "auto",
         "object": "model",
         "owned_by": "proxy-orchestrator",
         "port": 0,
-    }]
+    }
+    if RUNTIME_CONTEXT_WINDOWS:
+        auto_ctx: int = min(RUNTIME_CONTEXT_WINDOWS.values())
+        auto_entry["context_length"] = auto_ctx
+        auto_entry["max_model_len"] = auto_ctx
+    models: list[dict[str, Any]] = [auto_entry]
 
     for key in ALL_MODEL_KEYS:
-        models.append({
+        entry: dict[str, Any] = {
             "id": key,
             "object": "model",
             "owned_by": "polystrata",
             "port": POLYSTRATA_PORT,
-        })
+        }
+        ctx: Optional[int] = RUNTIME_CONTEXT_WINDOWS.get(key)
+        if ctx is not None:
+            entry["context_length"] = ctx
+            entry["max_model_len"] = ctx
+        models.append(entry)
 
     for key in sorted(BRIDGE_MODEL_KEYS):
         models.append({

@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 import pytest
@@ -19,6 +19,7 @@ import pytest_asyncio
 
 import constants
 import proxy
+import routes
 
 
 def _real_systemd() -> tuple[Any, Any]:
@@ -135,19 +136,30 @@ class TestGetPort:
 
 def _expected_models() -> list[dict[str, Any]]:
     """The fixed /v1/models list, built from constants alone."""
-    models: list[dict[str, Any]] = [{
+    windows = constants.RUNTIME_CONTEXT_WINDOWS
+    auto_entry: dict[str, Any] = {
         "id": "auto",
         "object": "model",
         "owned_by": "proxy-orchestrator",
         "port": 0,
-    }]
+    }
+    if windows:
+        auto_ctx: int = min(windows.values())
+        auto_entry["context_length"] = auto_ctx
+        auto_entry["max_model_len"] = auto_ctx
+    models: list[dict[str, Any]] = [auto_entry]
     for key in constants.ALL_MODEL_KEYS:
-        models.append({
+        entry: dict[str, Any] = {
             "id": key,
             "object": "model",
             "owned_by": "polystrata",
             "port": constants.POLYSTRATA_PORT,
-        })
+        }
+        ctx: Optional[int] = windows.get(key)
+        if ctx is not None:
+            entry["context_length"] = ctx
+            entry["max_model_len"] = ctx
+        models.append(entry)
     for key in sorted(constants.BRIDGE_MODEL_KEYS):
         models.append({
             "id": key,
@@ -205,3 +217,56 @@ class TestListModels:
         response = await endpoint_client.get("/v1/models")
         assert response.status_code == 200
         assert response.json() == {"object": "list", "data": _expected_models()}
+
+    @pytest.mark.asyncio
+    async def test_polystrata_and_auto_expose_runtime_context_window(
+        self, endpoint_client: Any,
+    ) -> None:
+        response = await endpoint_client.get("/v1/models")
+        assert response.status_code == 200
+        by_id = {entry["id"]: entry for entry in response.json()["data"]}
+        windows = constants.RUNTIME_CONTEXT_WINDOWS
+        assert windows, "expected a non-empty runtime context window table"
+
+        auto_ctx: int = min(windows.values())
+        assert isinstance(auto_ctx, int) and auto_ctx > 0
+        assert by_id["auto"]["context_length"] == auto_ctx
+        assert by_id["auto"]["max_model_len"] == auto_ctx
+
+        for key in constants.ALL_MODEL_KEYS:
+            ctx: int = windows[key]
+            assert isinstance(ctx, int) and ctx > 0
+            assert by_id[key]["context_length"] == ctx
+            assert by_id[key]["max_model_len"] == ctx
+
+    @pytest.mark.asyncio
+    async def test_bridge_models_omit_context_window(
+        self, endpoint_client: Any,
+    ) -> None:
+        response = await endpoint_client.get("/v1/models")
+        assert response.status_code == 200
+        by_id = {entry["id"]: entry for entry in response.json()["data"]}
+        assert constants.BRIDGE_MODEL_KEYS
+        for key in constants.BRIDGE_MODEL_KEYS:
+            assert key in by_id
+            assert "context_length" not in by_id[key]
+            assert "max_model_len" not in by_id[key]
+
+    @pytest.mark.asyncio
+    async def test_context_window_tracks_runtime_context_windows_constant(
+        self, endpoint_client: Any, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        mixed: dict[str, int] = {
+            key: 65_536 if key == "professional" else 131_072
+            for key in constants.RUNTIME_CONTEXT_WINDOWS
+        }
+        monkeypatch.setattr(routes, "RUNTIME_CONTEXT_WINDOWS", mixed)
+        response = await endpoint_client.get("/v1/models")
+        assert response.status_code == 200
+        by_id = {entry["id"]: entry for entry in response.json()["data"]}
+        assert by_id["professional"]["context_length"] == 65_536
+        assert by_id["professional"]["max_model_len"] == 65_536
+        assert by_id["auto"]["context_length"] == 65_536
+        assert by_id["auto"]["max_model_len"] == 65_536
+        assert by_id["coder"]["context_length"] == 131_072
+        assert by_id["coder"]["max_model_len"] == 131_072

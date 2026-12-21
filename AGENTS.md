@@ -78,6 +78,13 @@ project-specific.
    explicit user-approved extension of the R1 carve-out (2026-08-03, proxy-only
    changes).
 
+   **Documented carve-out — repo context** (`routes.py` `_inject_repo_context`):
+   the proxy MAY append recent OpenCode task summaries and the bridge
+   directory's Git state to the OUTBOUND system message. It is off by default:
+   the client must opt in per request with `X-Proxy-Repo-Context: on`. It never
+   fires on a request that carries tools, never touches user or assistant text,
+   and never mutates the client's stored conversation or the DB audit copy.
+
 2. **No payload injection in flight**: the proxy never injects synthetic assistant
    content deltas (triage/loading messages, audit overrides) into in-flight
    `tool_calls` JSON. Triage metadata must go in a separate SSE chunk

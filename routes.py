@@ -889,7 +889,7 @@ async def _inject_repo_context(
     (the whole conversation); it is cache-stable between repo changes,
     and tool-calling requests skip it (``_govern_messages``).  Never
     touches the client's stored conversation or the DB audit copy.
-    Opt out per request with ``X-Proxy-Repo-Context: off``.
+    Off by default; opt in per request with ``X-Proxy-Repo-Context: on``.
     """
     block = await asyncio.to_thread(_repo_context_block)
     if not block:
@@ -974,15 +974,16 @@ async def _govern_messages(
     # Repo-context injection (R1 carve-out, user-requested 2026-08-14):
     # the local model has no tools and no visibility of the opencode
     # agents' work; append the recent-task summaries + working-tree state
-    # to the OUTBOUND system message.  Opt out per request with
-    # ``X-Proxy-Repo-Context: off``.  Skipped when the request carries
+    # to the OUTBOUND system message.  Off by default (2026-12-21): the
+    # notes leaked into replies to unrelated chats.  Opt in per request
+    # with ``X-Proxy-Repo-Context: on``.  Skipped when the request carries
     # tools (2026-10-16): the client reads the files itself, and its own
     # writes changed the block mid tool loop, so every following round
     # re-prefilled the whole conversation behind the system message
     # (10.9k tokens / 17s measured on professional).
     if (
         not has_tools
-        and request.headers.get("x-proxy-repo-context", "").strip().lower() != "off"
+        and request.headers.get("x-proxy-repo-context", "").strip().lower() == "on"
     ):
         messages = await _inject_repo_context(messages)
     # Search-result enrichment (explicit user-approved R1 carve-out

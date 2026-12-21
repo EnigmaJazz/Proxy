@@ -6,8 +6,8 @@ conversation can't pick up the code.  The proxy captures completed
 opencode tasks (summary + working-tree snapshot) and appends a compact
 repo-state block (including the work files' CONTENT) to the OUTBOUND
 system message (R1 carve-out, 2026-08-14).  The block reads the bridge
-directory (OPENCODE_BRIDGE_DIRECTORY — the nanobot workspace).  Opt
-out per request with ``X-Proxy-Repo-Context: off``.
+directory (OPENCODE_BRIDGE_DIRECTORY — the nanobot workspace).  Off by
+default; opt in per request with ``X-Proxy-Repo-Context: on``.
 """
 from __future__ import annotations
 
@@ -101,10 +101,10 @@ class TestRepoContextCapture:
 
 class TestRepoContextInjection:
     """The block lands in the OUTBOUND system message, appended (KV-cache
-    position), with the per-request opt-out."""
+    position), only when the request opts in."""
 
     @pytest.mark.asyncio
-    async def test_appended_by_default(self, work_repo: Any) -> None:
+    async def test_appended_when_opted_in(self, work_repo: Any) -> None:
         import routes
 
         routes._RECENT_OPENCODE_WORK.clear()
@@ -112,7 +112,7 @@ class TestRepoContextInjection:
             routes._capture_opencode_work(["Fixed the token monitor."])
             msgs = [{"role": "system", "content": "You are helpful."},
                     {"role": "user", "content": "hi"}]
-            out = await _govern(msgs, {})
+            out = await _govern(msgs, {"x-proxy-repo-context": "on"})
             # Appended after the stable system content (cache-visible
             # prefix intact), never mutating the input.
             assert out[0]["content"].startswith("You are helpful.")
@@ -125,7 +125,19 @@ class TestRepoContextInjection:
             routes._RECENT_OPENCODE_WORK.clear()
 
     @pytest.mark.asyncio
-    async def test_opt_out(self, work_repo: Any) -> None:
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {},
+            {"x-proxy-repo-context": ""},
+            {"x-proxy-repo-context": "off"},
+            {"x-proxy-repo-context": "true"},
+        ],
+    )
+    async def test_off_unless_opted_in(
+        self, work_repo: Any, headers: dict[str, str],
+    ) -> None:
+        """Unrelated chats must not carry another project's work notes."""
         import routes
 
         routes._RECENT_OPENCODE_WORK.clear()
@@ -134,7 +146,7 @@ class TestRepoContextInjection:
             msgs = [{"role": "system", "content": "sys"},
                     {"role": "user", "content": "hi"}]
             out = await _govern(
-                msgs, {"x-proxy-repo-context": "off", "x-proxy-date-time": "off"},
+                msgs, {**headers, "x-proxy-date-time": "off"},
             )
             assert out[0]["content"] == "sys"
         finally:
@@ -153,7 +165,9 @@ class TestRepoContextInjection:
             msgs = [{"role": "system", "content": "sys"},
                     {"role": "user", "content": "hi"}]
             out = await _govern(
-                msgs, {"x-proxy-date-time": "off"}, has_tools=True,
+                msgs,
+                {"x-proxy-repo-context": "on", "x-proxy-date-time": "off"},
+                has_tools=True,
             )
             assert out[0]["content"] == "sys"
             assert out[1] == msgs[1]
@@ -170,7 +184,7 @@ class TestRepoContextInjection:
         try:
             msgs = [{"role": "system", "content": "sys"},
                     {"role": "user", "content": "hi"}]
-            out = await _govern(msgs, {})
+            out = await _govern(msgs, {"x-proxy-repo-context": " On "})
             # No captured tasks, but the live working-tree/commit state is
             # still injected (the repo IS the shared artifact).
             assert "[Recent commits]" in out[0]["content"]
@@ -255,8 +269,8 @@ class TestRepoContentSection:
 
 
 class TestRepoContextWire:
-    """End-to-end: a tool-calling request's OUTBOUND system message carries
-    no repo block; a plain chat request still does."""
+    """End-to-end: the OUTBOUND system message carries the repo block only
+    on a plain chat request that opts in."""
 
     _TOOLS = [{
         "type": "function",
@@ -273,6 +287,7 @@ class TestRepoContextWire:
         *,
         tools: list[dict[str, Any]] | None,
         dream: bool = False,
+        opt_in: bool = True,
     ) -> str:
         from unittest.mock import AsyncMock, patch
 
@@ -288,6 +303,9 @@ class TestRepoContextWire:
         }
         if tools:
             body["tools"] = tools
+        headers = {"Authorization": "Bearer agent-key"}
+        if opt_in:
+            headers["X-Proxy-Repo-Context"] = "on"
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), patch(
             "routes._repo_context_block", return_value="REPO-BLOCK-MARKER",
@@ -297,7 +315,7 @@ class TestRepoContextWire:
             response = await client.post(
                 "/v1/chat/completions",
                 json=body,
-                headers={"Authorization": "Bearer agent-key"},
+                headers=headers,
             )
             await response.aread()
         assert response.status_code == 200, response.text
@@ -312,7 +330,16 @@ class TestRepoContextWire:
         assert "REPO-BLOCK-MARKER" not in system
 
     @pytest.mark.asyncio
-    async def test_plain_request_outbound_keeps_repo_block(
+    async def test_plain_request_outbound_has_no_repo_block_by_default(
+        self, image_client: Any,
+    ) -> None:
+        system = await self._outbound_system(
+            image_client, tools=None, opt_in=False,
+        )
+        assert "REPO-BLOCK-MARKER" not in system
+
+    @pytest.mark.asyncio
+    async def test_opted_in_plain_request_outbound_keeps_repo_block(
         self, image_client: Any,
     ) -> None:
         system = await self._outbound_system(image_client, tools=None)

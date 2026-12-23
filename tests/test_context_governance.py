@@ -232,6 +232,41 @@ class TestStripProxyStatus:
         assert any(m.get("tool_calls") for m in cleaned)
         assert any(m["role"] == "tool" for m in cleaned)
 
+    def test_keeps_answer_merged_after_status(self) -> None:
+        # Clients that join the stream (Hermes) store status and answer as
+        # ONE assistant message.  Dropping it whole erased the answer, so
+        # the model answered the earlier question again.
+        messages = [
+            {"role": "user", "content": "tell me a joke"},
+            {
+                "role": "assistant",
+                "content": f"{STATUS_SENTINEL}🔍 Proxy triage: classified as CHAT\n**Joke**\n\nNada.",
+            },
+            {"role": "user", "content": "weather?"},
+        ]
+        cleaned = strip_proxy_status(messages)
+        assert [m["content"] for m in cleaned] == [
+            "tell me a joke", "**Joke**\n\nNada.", "weather?",
+        ]
+        # The client's own list is never mutated.
+        assert messages[1]["content"].startswith(STATUS_SENTINEL)
+
+    def test_strips_tool_status_after_answer_text(self) -> None:
+        messages = [
+            {
+                "role": "assistant",
+                "content": f"Let me check.{STATUS_SENTINEL}🔧 terminal(ls)\n",
+                "tool_calls": [{"id": "call_1", "function": {"name": "terminal"}}],
+            },
+        ]
+        cleaned = strip_proxy_status(messages)
+        assert cleaned[0]["content"] == "Let me check."
+        assert cleaned[0]["tool_calls"] == messages[0]["tool_calls"]
+
+    def test_keeps_zero_width_space_inside_model_text(self) -> None:
+        messages = [{"role": "assistant", "content": f"foo{STATUS_SENTINEL}bar baz"}]
+        assert strip_proxy_status(messages) == messages
+
     def test_never_strips_user_content_with_sentinel(self) -> None:
         # A user who literally types the sentinel prefix at the start of
         # their own message must never lose it.

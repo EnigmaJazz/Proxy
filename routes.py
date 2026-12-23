@@ -2222,7 +2222,8 @@ async def _event_stream(
                     status_msg = _format_status(tc)
                     if status_msg:
                         yield _make_status_chunk(
-                            status_msg + "\n",
+                            # One line: the outbound strip removes whole lines.
+                            status_msg.replace("\n", " ") + "\n",
                             kind="tool_status",
                         )
                 # Emit the actual tool_calls chunks for non-looped calls.

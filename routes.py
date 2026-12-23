@@ -2024,12 +2024,10 @@ async def _event_stream(
             for event_line in proxy_preamble:
                 yield event_line
         # ---- Yield triage metadata as first SSE chunk ---------------------
-        # Let the frontend know which model was selected and why, so
-        # users see the routing announcement during the model-loading
-        # gap.  Skipped mid-tool-flow entirely: the model is continuing
-        # a chain it already started, so re-announcing the route adds
-        # noise AND feeds the model's own input with repeated "Proxy
-        # triage" text.
+        # An SSE comment line: it starts the stream at once and shows the
+        # route to anyone who reads the raw stream, but clients ignore it.
+        # One model serves every route, so users do not need to see it.
+        # Skipped mid-tool-flow: the route was already announced.
         last_msg = processed_messages[-1] if processed_messages else {}
         mid_tool_flow = (
             last_msg.get("role") == "assistant" and "tool_calls" in last_msg
@@ -2038,9 +2036,7 @@ async def _event_stream(
             route, client_named_model=client_named_model,
         )
         if not mid_tool_flow:
-            # Trailing newline: the triage must not run straight into
-            # the model's response (2026-08-08).
-            yield _make_status_chunk(triage_msg + "\n", kind="triage")
+            yield f": {triage_msg}\n\n"
         if chat_stream is not None:
             stream_source = chat_stream
         else:
@@ -3086,7 +3082,7 @@ def _make_proxy_event(event: str, payload: dict[str, Any]) -> str:
 
 
 def _make_status_chunk(content: str, kind: str = "status") -> str:
-    """Render proxy-injected UX (triage, loading, tool status, cache) as
+    """Render proxy-injected UX (loading, tool status, cache) as
     visible ``delta.content`` with the ``STATUS_SENTINEL`` prefix.
 
     Status is emitted as regular content so frontends render it inline
@@ -3121,7 +3117,7 @@ def _make_status_chunk(content: str, kind: str = "status") -> str:
 
 
 # ---------------------------------------------------------------------------
-# Triage message builder — transparent first SSE chunk
+# Triage message builder — first SSE line, a comment that clients ignore
 # ---------------------------------------------------------------------------
 
 def _build_triage_message(

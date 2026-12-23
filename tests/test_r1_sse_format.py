@@ -3,7 +3,7 @@
 The proxy's behavior is a balance between two concerns:
 
 1. **User feedback during long delays** (cold starts, hotswaps): the user
-   wants to see what's happening.  Triage and loading messages are
+   wants to see what's happening.  Loading and tool messages are
    emitted as visible ``delta.content`` (sentinel-prefixed) so clients
    render them inline.
 
@@ -11,7 +11,8 @@ The proxy's behavior is a balance between two concerns:
    never mutates in-flight ``tool_calls`` JSON or terminates with a
    non-standard ``finish_reason``.
 
-Proxy-injected status (triage, loading, tool status, cache) is emitted
+Triage is an SSE comment line, which clients ignore.
+Other proxy-injected status (loading, tool status, cache) is emitted
 as ``delta.content`` prefixed with the zero-width sentinel
 ``\u200b`` (``STATUS_SENTINEL``) and marked ``model: "proxy-system"``.
 The prefix is what makes the chunk identifiable: ``strip_proxy_status``
@@ -257,20 +258,10 @@ class TestProxyMessagesAsContent:
     SENTINEL = "\u200b"
 
     @pytest.mark.asyncio
-    async def test_triage_emitted_as_sentinel_content(self, r1_client) -> None:
-        """The routing announcement must arrive as sentinel-prefixed
-        ``delta.content`` (so Telegram renders it inline), marked
-        ``model: "proxy-system"``, and must never appear in plain
-        (non-sentinel) content.
-
-        Triage text was previously emitted as plain content so Telegram
-        rendered it inline, but every assistant turn in a long
-        conversation then started with "🔍 Proxy triage: ..." and the
-        model began echoing that pattern at length — the "routing loop
-        with no output" symptom.  The sentinel prefix preserves inline
-        visibility while letting ``strip_proxy_status`` keep the text
-        out of the model's input.
-        """
+    async def test_triage_is_an_sse_comment(self, r1_client) -> None:
+        """The routing announcement is one SSE comment line and never
+        visible content: every route goes to the same model, so users do
+        not need it.  The comment still starts the stream at once."""
         capture = _StreamCapture()
         with patch("routes.open_chat_stream", new=as_open(capture)), \
              patch(
@@ -291,36 +282,14 @@ class TestProxyMessagesAsContent:
         assert response.status_code == 200, text
         events = _parse_sse_events(text)
 
-        # The triage must appear once as sentinel-prefixed content marked
-        # proxy-system, and never in plain (non-sentinel) content.
-        triage_found = False
+        comments = [ln for ln in text.splitlines() if ln.startswith(":")]
+        assert sum("🔍 Proxy triage" in ln for ln in comments) == 1, text
         for _event_name, event_data in events:
             for ch in event_data.get("choices", []):
-                content = ch.get("delta", {}).get("content", "")
-                if "🔍 Proxy triage" not in content:
-                    continue
-                assert content.startswith(self.SENTINEL), (
-                    f"triage content must carry the status sentinel; "
-                    f"events: {events!r}"
+                content = ch.get("delta", {}).get("content") or ""
+                assert "Proxy triage" not in content, (
+                    f"triage must not be visible content; events: {events!r}"
                 )
-                assert event_data.get("model") == "proxy-system", (
-                    f"triage chunk should be marked proxy-system, "
-                    f"got {event_data.get('model')!r}"
-                )
-                triage_found = True
-        assert triage_found, (
-            f"expected triage as sentinel-prefixed delta.content; "
-            f"events: {events!r}"
-        )
-
-        for _event_name, event_data in events:
-            for ch in event_data.get("choices", []):
-                content = ch.get("delta", {}).get("content", "")
-                if "Proxy triage" in content:
-                    assert content.startswith(self.SENTINEL), (
-                        f"triage must not leak into plain delta.content; "
-                        f"events: {events!r}"
-                    )
 
     @pytest.mark.asyncio
     async def test_triage_skipped_on_mid_tool_flow(self, r1_client) -> None:

@@ -20,7 +20,7 @@ Constraints (deliberate):
 
 - Only ``role: \"tool\"`` result messages are truncated or replaced. User,
   assistant and system text is NEVER rewritten; the snip drops whole old
-  turns, and ``strip_proxy_status`` drops the proxy's own status messages.
+  turns, and ``strip_proxy_status`` removes the proxy's own status lines.
 - The client's stored conversation and the DB job audit copy are untouched —
   governance operates on a copy that is only ever sent to the model.
 - The snip never splits a tool_call/result pair, never drops the most
@@ -61,29 +61,51 @@ logger = get_logger("kinver.context_governance")
 STATUS_SENTINEL = "\u200b"  # zero-width space
 
 
+# One status segment: a sentinel at the start of a line, or one directly
+# before a known status glyph (status that follows answer text without a
+# line break), up to and including the end of that line.  A zero-width
+# space inside ordinary model text matches neither form.
+_STATUS_LINE_RE = re.compile(
+    r"(?:^\u200b|\u200b(?=[🔍🔀🔧]))[^\n]*(?:\n|\Z)", re.MULTILINE
+)
+
+# The coding-decision question spans several lines and is always a whole
+# message (routes._CODING_QUESTION_PREFIX).
+_CODING_QUESTION_START = STATUS_SENTINEL + "⚡ Coding decision:"
+
+
 def strip_proxy_status(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop proxy-owned status content from the OUTBOUND model-copy.
+    """Remove proxy-owned status content from the OUTBOUND model-copy.
 
     The proxy emits triage/loading/tool-status as visible ``delta.content``
-    so frontends show feedback during loading and tool gaps.  Those chunks
-    get stored by the client as assistant messages, so before forwarding we
-    drop any assistant message whose content starts with ``STATUS_SENTINEL``
-    (and carries no tool_calls).  The model therefore never sees its own
-    status echoed back, while the user's chat still shows the feedback.
+    so frontends show feedback during loading and tool gaps.  Some clients
+    store each status as its own assistant message; others join the whole
+    stream, so one message holds the status AND the model's answer.  Only
+    the status lines are removed.  A message is dropped when nothing else
+    is left in it and it carries no tool_calls.  The input is not mutated.
 
     Loop-warning chunks are deliberately NOT sentinel-prefixed: they are
     model-directed corrective signals and must reach the next turn.
     """
-    return [
-        msg
-        for msg in messages
-        if not (
-            msg.get("role") == "assistant"
-            and isinstance(msg.get("content"), str)
-            and msg.get("content").startswith(STATUS_SENTINEL)
-            and not msg.get("tool_calls")
-        )
-    ]
+    cleaned: list[dict[str, Any]] = []
+    for msg in messages:
+        content = msg.get("content")
+        if (
+            msg.get("role") != "assistant"
+            or not isinstance(content, str)
+            or STATUS_SENTINEL not in content
+        ):
+            cleaned.append(msg)
+            continue
+        if content.startswith(_CODING_QUESTION_START):
+            text = ""
+        else:
+            text = _STATUS_LINE_RE.sub("", content)
+        if text == content:
+            cleaned.append(msg)
+        elif text.strip() or msg.get("tool_calls"):
+            cleaned.append({**msg, "content": text})
+    return cleaned
 
 
 def default_tool_results_root() -> Path:

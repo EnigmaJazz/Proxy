@@ -889,7 +889,7 @@ async def _inject_repo_context(
     (the whole conversation); it is cache-stable between repo changes,
     and tool-calling requests skip it (``_govern_messages``).  Never
     touches the client's stored conversation or the DB audit copy.
-    Opt out per request with ``X-Proxy-Repo-Context: off``.
+    Off by default; opt in per request with ``X-Proxy-Repo-Context: on``.
     """
     block = await asyncio.to_thread(_repo_context_block)
     if not block:
@@ -974,15 +974,16 @@ async def _govern_messages(
     # Repo-context injection (R1 carve-out, user-requested 2026-08-14):
     # the local model has no tools and no visibility of the opencode
     # agents' work; append the recent-task summaries + working-tree state
-    # to the OUTBOUND system message.  Opt out per request with
-    # ``X-Proxy-Repo-Context: off``.  Skipped when the request carries
+    # to the OUTBOUND system message.  Off by default (2026-12-21): the
+    # notes leaked into replies to unrelated chats.  Opt in per request
+    # with ``X-Proxy-Repo-Context: on``.  Skipped when the request carries
     # tools (2026-10-16): the client reads the files itself, and its own
     # writes changed the block mid tool loop, so every following round
     # re-prefilled the whole conversation behind the system message
     # (10.9k tokens / 17s measured on professional).
     if (
         not has_tools
-        and request.headers.get("x-proxy-repo-context", "").strip().lower() != "off"
+        and request.headers.get("x-proxy-repo-context", "").strip().lower() == "on"
     ):
         messages = await _inject_repo_context(messages)
     # Search-result enrichment (explicit user-approved R1 carve-out
@@ -2023,12 +2024,10 @@ async def _event_stream(
             for event_line in proxy_preamble:
                 yield event_line
         # ---- Yield triage metadata as first SSE chunk ---------------------
-        # Let the frontend know which model was selected and why, so
-        # users see the routing announcement during the model-loading
-        # gap.  Skipped mid-tool-flow entirely: the model is continuing
-        # a chain it already started, so re-announcing the route adds
-        # noise AND feeds the model's own input with repeated "Proxy
-        # triage" text.
+        # An SSE comment line: it starts the stream at once and shows the
+        # route to anyone who reads the raw stream, but clients ignore it.
+        # One model serves every route, so users do not need to see it.
+        # Skipped mid-tool-flow: the route was already announced.
         last_msg = processed_messages[-1] if processed_messages else {}
         mid_tool_flow = (
             last_msg.get("role") == "assistant" and "tool_calls" in last_msg
@@ -2037,9 +2036,7 @@ async def _event_stream(
             route, client_named_model=client_named_model,
         )
         if not mid_tool_flow:
-            # Trailing newline: the triage must not run straight into
-            # the model's response (2026-08-08).
-            yield _make_status_chunk(triage_msg + "\n", kind="triage")
+            yield f": {triage_msg}\n\n"
         if chat_stream is not None:
             stream_source = chat_stream
         else:
@@ -2221,7 +2218,8 @@ async def _event_stream(
                     status_msg = _format_status(tc)
                     if status_msg:
                         yield _make_status_chunk(
-                            status_msg + "\n",
+                            # One line: the outbound strip removes whole lines.
+                            status_msg.replace("\n", " ") + "\n",
                             kind="tool_status",
                         )
                 # Emit the actual tool_calls chunks for non-looped calls.
@@ -3084,7 +3082,7 @@ def _make_proxy_event(event: str, payload: dict[str, Any]) -> str:
 
 
 def _make_status_chunk(content: str, kind: str = "status") -> str:
-    """Render proxy-injected UX (triage, loading, tool status, cache) as
+    """Render proxy-injected UX (loading, tool status, cache) as
     visible ``delta.content`` with the ``STATUS_SENTINEL`` prefix.
 
     Status is emitted as regular content so frontends render it inline
@@ -3119,7 +3117,7 @@ def _make_status_chunk(content: str, kind: str = "status") -> str:
 
 
 # ---------------------------------------------------------------------------
-# Triage message builder — transparent first SSE chunk
+# Triage message builder — first SSE line, a comment that clients ignore
 # ---------------------------------------------------------------------------
 
 def _build_triage_message(

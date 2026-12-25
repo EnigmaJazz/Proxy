@@ -133,7 +133,9 @@ def _resolve_sampling(
 # ---------------------------------------------------------------------------
 _PAUSE_RE = re.compile(r"(?i)\s*/pause(?:\s+(\d+))?\s*$")
 _RESUME_RE = re.compile(r"(?i)\s*/resume\s*$")
-_CLOUD_RE = re.compile(r"/cloud")
+# Anchored: this command sends the user's text to a cloud provider, so a mere
+# mention (a URL, a file path, pasted text) must never trigger it.
+_CLOUD_RE = re.compile(r"(?i)^\s*/cloud(?:\s|$)")
 _OPENCODE_RE = re.compile(r"(?i)^\s*/opencode(?:\s|$)")
 
 # Sentinel-prefixed coding-decision question.  Visible inline (like the
@@ -1235,7 +1237,7 @@ async def chat_completions(request: Request) -> Response:
         return await _handle_resume_command(state)
 
     # /cloud
-    if last_user and _CLOUD_RE.search(last_user.lower()):
+    if last_user and _CLOUD_RE.search(last_user):
         return await _handle_cloud_command(last_user)
 
     # /opencode — direct the request to the opencode agent instead of a

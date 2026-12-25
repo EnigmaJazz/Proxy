@@ -5,7 +5,7 @@ Two real bugs are covered here:
 1. ``/pause`` and ``/resume`` were dead code: the command regexes were
    ``^``-anchored but ``user_text`` is built from ``[role]: content``
    context lines (e.g. ``[user]: /pause 30``), so ``.match()`` never
-   succeeded.  They now use ``.search()`` like the ``/cloud`` regex.
+   succeeded.  They now use ``.search()``.
 
 2. The classifier emits ``project_name``, but two call sites
    read ``classification.get("project")`` (always ``None``) and the
@@ -132,6 +132,58 @@ class TestEmbeddedPauseResumeCommands:
         mock_resume.assert_awaited_once()
         args, _kwargs = mock_resume.await_args
         assert args[0] is proxy.app.state
+
+
+class TestEmbeddedCloudCommand:
+    """``/cloud`` sends the user's text to OpenRouter, so only a message
+    that STARTS with the command may reach the handler.
+    """
+
+    @staticmethod
+    async def _post(client: httpx.AsyncClient, content: str) -> AsyncMock:
+        mock_cloud = AsyncMock(return_value=JSONResponse({"cloud": True}))
+        with patch("routes._handle_cloud_command", new=mock_cloud), \
+             patch("routes.open_chat_stream", new=as_open(_StreamCapture())), \
+             patch(
+                 "routes.classify_request",
+                 new=AsyncMock(return_value=_classification()),
+             ):
+            response = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "auto",
+                    "messages": [{"role": "user", "content": content}],
+                },
+                headers={"Authorization": "Bearer agent-key"},
+            )
+            await response.aread()
+        assert response.status_code == 200
+        return mock_cloud
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content", ["/cloud explain this", "  /CLOUD explain this", "/cloud"],
+    )
+    async def test_leading_command_reaches_handler(
+        self, cmd_client, content: str,
+    ) -> None:
+        mock_cloud = await self._post(cmd_client, content)
+        mock_cloud.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "Summarise https://example.com/cloud for me",
+            "The files are in /srv/cloud/notes",
+            "Please explain what /cloud does",
+            "First line\n/cloud on a later line",
+            "/cloudflare is a path, not the command",
+        ],
+    )
+    async def test_mention_stays_local(self, cmd_client, content: str) -> None:
+        mock_cloud = await self._post(cmd_client, content)
+        mock_cloud.assert_not_awaited()
 
 
 class TestClassificationProjectNameFlowsThrough:
